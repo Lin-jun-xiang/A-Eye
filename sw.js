@@ -4,7 +4,7 @@
 // stale-while-revalidate 很容易讓不同版本的模組混在一起（極難除錯）。
 // 離線時才回退到快取。
 
-const CACHE = 'aeye-v13';
+const CACHE = 'aeye-v14';
 
 const FILES = [
   './',
@@ -25,9 +25,9 @@ const FILES = [
   './src/perception/detector.worker.js',
   './src/tracking/kalmanBox.js',
   './src/tracking/tracker.js',
-  './src/motion/opticalFlow.js',
-  './src/motion/bboxScale.js',
-  './src/motion/departure.js',
+  './src/motion/similarity.js',
+  './src/motion/keyframeTracker.js',
+  './src/motion/standstill.js',
   './src/motion/egoMotion.js',
   './src/logic/frontCar.js',
   './src/logic/trafficLight.js',

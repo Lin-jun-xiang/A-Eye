@@ -1,18 +1,17 @@
 // 量測：(1) DETR 同幀重複框  (2) 目標 KF 框（畫面上那個）的高度/寬度穩定度
-import { installShims, loadCv, DetrDetector, frameReader } from './harness.mjs';
+import { installShims, DetrDetector, frameReader } from './harness.mjs';
 import { createRequire } from 'module';
 import { CONFIG } from '../../src/config.js';
 import { Pipeline } from '../../src/core/pipeline.js';
 const require_ = createRequire(import.meta.url);
 const [W,H,fps,t0] = process.argv.slice(2,6).map(Number);
 installShims();
-await loadCv(new URL('./opencv.js', import.meta.url).pathname.replace(/^\//,''));
 const ort = require_('onnxruntime-node');
 CONFIG.detector.family='detr';
 const det=new DetrDetector(CONFIG,new URL('../../models/detr-resnet-50-fp16.onnx',import.meta.url).pathname.replace(/^\//,''),ort);
 await det.init();
 const pipeline=new Pipeline({cfg:CONFIG,gps:null,imu:null});
-pipeline.assumeStill=true; await pipeline.initCv(async()=>{});
+pipeline.assumeStill=true;
 const iou=(a,b)=>{const x1=Math.max(a.x,b.x),y1=Math.max(a.y,b.y),
   x2=Math.min(a.x+a.w,b.x+b.w),y2=Math.min(a.y+a.h,b.y+b.h);
   const iw=x2-x1,ih=y2-y1; if(iw<=0||ih<=0)return 0;

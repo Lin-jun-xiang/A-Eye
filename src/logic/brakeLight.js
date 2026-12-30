@@ -398,12 +398,6 @@ export class BrakeLightDetector {
     return out;
   }
 
-  /** 先驗對數勝算比：ln( P(熄燈│即將起步) / P(熄燈│不起步) ) */
-  priorLlr() {
-    const b = this.cfg.brakeLight;
-    return Math.log(Math.max(b.pOffGivenDepart, 1e-6) / Math.max(b.pOffGivenStay, 1e-6));
-  }
-
   /**
    * 影像端封裝：裁切目標框 → RGBA → updateFromStats。
    * @returns updateFromStats 的回傳

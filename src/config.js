@@ -12,16 +12,12 @@ export const CONFIG = {
   loop: {
     detectHz: 8,        // YOLO 提交上限（實際受推論速度限制，會自動掉幀不排隊）
     lightHz: 5,         // 紅綠燈色彩分析
-    flowHz: 25,         // 光流：跟著 video frame 跑，這是上限
   },
 
   // ---------- 相機 ----------
   camera: {
     width: 1280,
     height: 720,
-    // 光流的 ROI 最長邊上限（px）。ROI 以「原生解析度」裁切後最多縮到這個大小，
-    // 絕不整幀降採樣 —— 訊號強度與解析度成正比。
-    roiMaxSide: 384,
   },
 
   // ---------- 物件偵測 ----------
@@ -244,8 +240,14 @@ export const CONFIG = {
       // 否則 track 一斷就立刻放棄，鎖定形同虛設
       lostRevertMs: 4000,
     },
-    corridorSoftness: 0.8,      // 走廊外的高斯尾巴（以半寬為單位）
-    minCorridorWeight: 0.12,    // 低於此權重才真正排除
+    // 「在不在本車道」用**車寬**當尺：橫向偏移 / 框寬 × 車寬 = 偏移幾公尺。
+    // 焦距、距離、相機高度都消掉，接地點被儀表板遮住也不影響。
+    // 鄰車道中心在 3.2m 外 ≈ 1.8 個車寬。
+    laneInner: 0.7,             // 偏移 ≤ 0.7 車寬 → 完全在本車道
+    laneSoftness: 0.35,         // 超出後的高斯尾巴
+    edgeClipFrac: 0.015,        // 框緣距畫面邊多近（畫面寬比例）算「被切掉」
+    cleanMemoryMs: 8000,        // 多久內看過完整的本車道車 → 不考慮被切掉的大框
+    minCorridorWeight: 0.12,    // 低於此權重排除（≈ 偏移 1.4 個車寬）
     horizonFallback: 0.45,      // 無 IMU 重力向量時的地平線 y 比例
 
     // ---- 幾何可信度（軟性加權，不是硬性排除）----
@@ -345,137 +347,70 @@ export const CONFIG = {
     },
   },
 
-  // ---------- 光流 ----------
-  flow: {
-    // OpenCV.js 來源（~10MB）。docs.opencv.org 沒有送 CORS 標頭，
-    // 所以只能用 <script> 標籤載入（no-cors），不能用 fetch。
-    // 依序嘗試，避免單一網址失效就整個起步偵測停擺。
-    cvUrls: [
-      'https://docs.opencv.org/4.9.0/opencv.js',
-      'https://docs.opencv.org/4.10.0/opencv.js',
-      'https://docs.opencv.org/4.8.0/opencv.js',
-    ],
-    // ---- 夜間的關鍵：對比度正規化 ----
-    // 實車量測（夜間、近距離的白車）：目標框內 **81% 的像素落在最暗的 32 階**，
-    // 那是一片沒有梯度的暗區。goodFeaturesToTrack 在原始灰階上只撒得出
-    // **1 個前景點**（下限是 12）→ 每一 tick 都 fg-too-few → 完全沒有量測，
-    // 起步判定的證據因此永遠是 0。
-    //
-    // 加上 CLAHE（對比度受限的自適應直方圖等化）之後，同一幀、同一個
-    // qualityLevel，前景點從 1 個變成 50 個，而且全部通過 forward-backward。
-    // 「受限」（clipLimit）這一項很重要：它避免把暗區的雜訊也放大成假角點。
-    claheClip: 3.0,
-    claheTiles: 8,
-    // goodFeaturesToTrack 的參數。qualityLevel 是「相對於最強角點」的比例，
-    // 所以夜間只要畫面裡有一盞路燈，門檻就會被它拉高、其餘紋理全被濾掉。
-    // CLAHE 之後 0.01 已經夠用，但保留成可調參數，因為它與 CLAHE 相互影響。
-    featureQuality: 0.01,
-    featureMinDistPx: 6,
-    maxFgPoints: 80,
-    maxBgPoints: 100,
-    winSize: 21,
-    pyrLevels: 3,
-    minFgPoints: 12,
-    minBgPoints: 10,
-    resampleMs: 900,
-    // 量測基線（毫秒）。訊號 ∝ dt，雜訊（LK 的次像素誤差）與 dt 無關，
-    // 所以「每幀比一次」是 SNR 最差的做法：40ms 內尺度只變 0.1%。
-    // 改成「每 baselineMs 產生一筆量測，且相鄰量測不重疊」——
-    // SNR 提升約 6 倍，同時保住 SPRT 需要的觀測獨立性
-    // （重疊基線會讓相鄰觀測高度相關，證據被重複計算，那正是 v6 的老毛病）。
-    baselineMs: 240,
-    roiInflate: 1.7,        // ROI = bbox × 1.7（外圈當背景環）
-    fgShrink: 0.10,         // 前景取 bbox 內縮 10%（避開邊緣混入背景）
-    fbErrorPx: 1.0,         // forward-backward 一致性上限（低解析度像素）
-    // 相似變換擬合的離群點剔除門檻，單位是「殘差自己的 MAD σ」的倍數，
-    // 不是像素 —— 雜訊尺度由資料自己估出來。
-    // （原本這裡是 ransacReprojPx，但 RANSAC 那條路依賴官方 opencv.js
-    //   沒有編入的 estimateAffinePartial2D，見 opticalFlow.js 的說明）
-    outlierSigma: 2.5,
-    minBgInlierRatio: 0.5,  // 背景 inlier 比例過低 → 該 tick 不可信
+  // ---------- 關鍵幀追蹤器（見 motion/keyframeTracker.js）----------
+  keyframe: {
+    roiInflate: 1.7,        // 裁切範圍 = 車框 × 1.7，外圈當背景
+    roiMinFrac: 0.6,        // 裁切範圍至少是畫面短邊的此比例（遠車也要有足夠背景）
+    roiMaxSide: 384,        // 裁切後最長邊（px）
+    bodyAspect: 0.85,       // 車身高度 ≤ 寬度 × 此值（超出的多半是儀表板）
+    bgBottomFrac: 0.8,      // 背景點只取高於車身此比例處，避開儀表板
+    lostScales: [0.96, 0.9, 0.83, 0.75],   // 追丟時嘗試的縮小假設
+    fgShrink: 0.06,         // 前景取框內縮，避開邊緣混入的背景
+    pyrLevels: 4,
+    maxFgPoints: 70,
+    maxBgPoints: 50,
+    minFgPoints: 10,        // 少於此數 → 紋理不足，交給 widthWatch 備援
+    minBgPoints: 8,
+    minBgRatio: 0.4,        // 背景點要有這個比例一致才可信
+    minCorner: 60,          // 角點強度下限（灰階梯度平方和），只擋純平面
+    minNcc: 0.75,           // 對位後的相關係數下限 → 被遮住的點會掉到這以下
+    inlierPx: 1.2,          // 剛體擬合的內點容差（ROI px）
+    minConf: 0.22,          // 還對得上的點 / 關鍵幀的點（70 點裡 15 點同屬一個剛體已遠非巧合）
+    minBoxPx: 24,
   },
 
-  // ---------- 第二條量測路徑：bbox 尺度變化率 ----------
-  // 光流是比較準的估計器，但實測可用率只有 27%（其餘是累積基線中或
-  // 重新錨定中），而前車起步的窗口可能只有 1~2 秒。這條路只需要
-  // 「偵測器看得到車」，與光流的失效模式互補。詳見 bboxScale.js 檔頭。
-  bboxScale: {
-    // 不重疊的固定基線 —— 與光流的 flow.baselineMs 完全同一套規矩。
-    // 比光流長，因為單筆偵測框的尺寸雜訊遠大於 LK 的次像素誤差：
-    // 訊號 ∝ dt 而雜訊與 dt 無關，所以基線是唯一能換到 SNR 的東西。
-    // 600ms：以 V=0.2（TTC 5 秒，塞車起步的典型值）計，log 尺度變化 0.12，
-    // 而 σ 約 0.03~0.05 → z ≈ 2.4~4，剛好高於 SPRT 的效應量 2.0。
-    baselineMs: 600,
-    // 擬合一條直線至少要 3 個點才有殘差可估
+  // ---------- 起步判定（見 motion/standstill.js）----------
+  standstill: {
+    hz: 15,
+    // 觸發門檻：車框縮小的比例 ≈ 前車已前進距離 / 車距。
+    // 3.5% ⇔ 6 公尺外前進 21 公分。再低就會被「手持手機前後晃」誤觸
+    //（手往後移 10 公分、車距 5 公尺 = 2%）。
+    minShift: 0.035,
+    primedFactor: 0.65,     // 剎車燈剛熄（獨立證據）→ 門檻乘上此值
+    noiseSigma: 6,          // 門檻至少是實測雜訊的幾倍
+    minRate: 0.02,          // 觸發當下必須仍在遠離（1/秒，⇔ TTC 50 秒）
+    trendMs: 450,           // 遠離速度的估計窗
+    bgCorrMax: 0.02,        // 背景尺度修正上限（對焦呼吸、手持前後晃）
+    armMs: 900,             // 連續靜止多久才算「停著」
+    settleDrift: 0.012,     // 上述期間允許的大小漂移
+    settleNoise: 0.01,
+    settleLateral: 0.05,    // 允許的橫向位移（車寬的比例）→ 擋橫越的車
+    settleLateralNoBg: 0.35, // 沒有背景可扣時，橫向量含手震
+    historySec: 2.5,
+    refTau: 8,              // 安靜時基準跟隨的時間常數（秒）
+    approachReset: 0.04,    // 反而變大超過此值 → 重新等停穩
+    rekeyQuietMs: 6000,
+    rekeyMovingMs: 700,
+    lostMs: 3000,           // 被擋住多久才放棄
+    maxDetAgeMs: 2500,      // 偵測框多舊還能拿來建關鍵幀
+    sameIou: 0.3,
+    switchMs: 300,
+    nearerRatio: 1.4,       // 選取結果比現在的目標寬這麼多 → 那台更近，快速換過去
+    lostReacquireMs: 1000,  // 追丟這麼久而偵測器仍看得到車 → 重新鎖定
+    switchArmedMs: 3000,    // 監看中要換目標，選取結果得持續不同這麼久
+    cooldownMs: 3000,
+  },
+
+  // ---------- 備援：只看偵測框寬度 ----------
+  widthWatch: {
+    edgeClipPx: 2,          // 框緣距畫面邊幾 px 內算被裁掉
+    minShift: 0.10,         // 偵測框寬度抖動實測約 2~5%，取 2 倍以上
+    noiseSigma: 4,
+    confirm: 2,             // 連續幾次偵測都低於門檻
     minSamples: 3,
-    // 每筆偵測的尺寸雜訊 σ 的 EMA 更新率（單一窗口的估計太不穩）
-    sigmaEma: 0.15,
-    // σ 的地板。用途只是防止「某個窗口殘差剛好為 0 → 宣稱無限精確」，
-    // 不是雜訊的真值 —— 設太高會把估計器的精度上限直接鎖死。
-    // 1%：框座標定位精度約 1px，近距離前車框寬 250~300px（0.35%），
-    // 取 1% 已有 3 倍餘裕；真實值由 EMA 自己學。
-    sigmaFloor: 0.01,
-    // 框的左/右緣距畫面邊幾 px 以內算「被裁掉」。左右同時被裁 → 寬度是
-    // 設限值而不是量測 → 不產出量測（見 bboxScale.js 紀律 4）。
-    // 這是像素量化的容差，不是可調的靈敏度：偵測器輸出的座標本來就會在
-    // 邊界上差個 1~2px。設 0 會因為 x=1 而漏掉真正貼邊的框。
-    edgeClipPx: 2,
-  },
-
-  // ---------- 起步判定 ----------
-  departure: {
-    // 觀測量：V = −d·log(尺度)/dt，單位 1/秒，物理上就是 1/TTC
-    // KF 過程雜訊：V 的隨機遊走強度 (1/s)²/s
-    qV: 0.02,
-    // 判定門檻（機率，不是像素）
-    alpha: 1e-4,            // 每次判定可容忍的誤警率 → z_fire = 3.72σ
-    beta: 0.05,             // 漏報率（用於 SPRT 門檻）
-    effectSize: 2.0,        // H1 的效應量（以每 tick 標準差為單位）
-    zClamp: 3.0,            // 單 tick 的 z 上限 —— 防止單一離群 tick 獨力觸發
-    // 物理最小值：1/TTC 低於此值視為「幾乎沒動」，不算起步
-    // 0.02 /s ⇔ TTC 50 秒 ⇔ 10 公尺外以 0.2 m/s 遠離
-    minInvTtc: 0.02,
-    dwellMs: 260,           // 證據需持續多久（防模型誤差造成的瞬時尖峰）
-    minTicks: 4,
-    // 已有獨立證據（剎車燈熄滅）時放寬 —— dwell 與 minTicks 的存在理由是
-    // 「防止模型誤差造成的瞬時尖峰獨力觸發」，而一個獨立來源的佐證
-    // 正當地降低了所需的自我佐證量。這不是偷跑，是貝氏更新。
-    dwellMsPrimed: 120,
-    minTicksPrimed: 2,
-    // 目標必須已被連續追蹤這麼久才「武裝」。
-    // 前車起步的前提是前車先在那裡；鑽車縫掠過的機車、切進來的車
-    // 都是短暫出現就持續遠離，不加這道前提就會變成誤報來源。
-    armMs: 500,
-    // 佐證：影像上前車應同時往地平線方向移動
-    requireUpwardMotion: true,
-    upwardAgreeRatio: 0.55,
-    // 只有位移量大於此值的量測才拿來投票 —— 次像素雜訊的符號等於擲硬幣，
-    // 讓它進投票池只會把比例永遠壓在 0.5 附近，變成一道隨機閘門。
-    upwardMinPx: 0.4,
-    upwardWindow: 10,
-    // 兩個獨立判據（KF z 檢定 與 tick 級 SPRT）都成立才觸發
-    requireBoth: true,
-    // SPRT 證據的時間常數（秒）。
-    //
-    // 這個值不能隨便填 —— 它與 zClamp / effectSize / A 之間有一條
-    // **必須成立的可達性條件**，而 1.2 曾經讓它不成立：
-    //
-    //   單筆量測能貢獻的 LLR 上限  perMeas = zClamp·μ − μ²/2 = 3·2 − 2 = 4
-    //   量測間隔 Δt 下的飽和上限    ceil = perMeas / (1 − e^(−Δt/τ))
-    //
-    // τ=1.2 時，Δt > 689ms（< 1.45Hz）就會讓 ceil < A = 9.16 ——
-    // **無論前車跑得多快，SPRT 在結構上都不可能觸發**。
-    // 而實測（2026-09-10 停等車陣）光流的量測就是這種速率：
-    // 18 秒內 135 個 tick 只有 36 筆量測，而且是叢發的。
-    // 離線跑機印出來的 `LLR=7.4/9.2` 不是巧合，那就是飽和上限。
-    //
-    // 現在反過來由「保證的最低量測率」推出 τ：bbox 尺度那條路每
-    // bboxScale.baselineMs（600ms）保證一筆，要求飽和上限有 2 倍餘裕：
-    //   perMeas / (1 − e^(−0.6/τ)) ≥ 2A  →  τ ≥ 2.44s
-    // 取 2.5s。誤警的代價由 departure.test.mjs 的誤警情境把關。
-    llrDecayTau: 2.5,
-    coastMs: 700,           // 目標短暫遺失時保留證據的時間（不再歸零！）
-    cooldownMs: 5000,
+    maxSamples: 24,
+    stillMs: 1300,
+    stillSpread: 0.06,
   },
 
   // ---------- 自車運動 ----------
@@ -504,7 +439,7 @@ export const CONFIG = {
     //   d log(s_bg)/dt ≈ 0.01 /s  →  背景的 TTC ≈ 100 秒
     // 也就是「10 公尺外的東西以 0.1 m/s 逼近」—— 那就是站著不動。
     // 但它在統計上是 8σ，於是 ego 被判成 MOVING、canAlert=false、
-    // departure.update() 每個 tick 都走 reset() 那條路
+    // 起步判定每個 tick 都被重置
     //（面板上就是 `V=0.000±100.000 n=0 ego-moving`），
     // **整個起步判定等於被關掉，而且完全無聲**。
     //
@@ -528,6 +463,7 @@ export const CONFIG = {
     imuWindowMs: 1200,
     // 視覺：背景點的中位位移（已扣陀螺儀旋轉）大於雜訊尺度數倍 → 移動
     visualMoveSigma: 4.0,
+    visualFreshMs: 1500,    // 視覺證據超過此時間視為過期
     unknownIsStill: false,  // 三路全不可用時，寧可靜默也不要亂報
   },
 
@@ -537,8 +473,6 @@ export const CONFIG = {
     // 陀螺儀 → 畫面位移的增益由 RLS 線上學習，這是可用門檻
     calibMinQuality: 0.55,
     calibMinSamples: 60,
-    // 若學到的增益與視覺觀測嚴重不符 → 該 tick 的背景估計不可信
-    disagreeSigma: 4.0,
   },
 
   // ---------- 剎車燈（快路徑）----------
@@ -698,11 +632,7 @@ export const CONFIG = {
       alertOnPress: false,
     },
 
-    // 「熄燈」給起步判定的先驗，用兩個可估計的機率表達（不是拍腦袋的分數）
-    pOffGivenDepart: 0.90,    // 即將起步時，剎車燈會熄的機率
-    pOffGivenStay: 0.02,      // 不起步卻熄燈（打 P/N、腳移開）的機率
-    // → 先驗 LLR = ln(0.90/0.02) ≈ 3.81
-    priorValidMs: 4000,       // 先驗的有效期：熄燈後多久內仍算「已預備」
+    priorValidMs: 4000,       // 熄燈後多久內算「已預備」（起步門檻乘 standstill.primedFactor）
 
     // 直接對「鬆剎車」本身發一個較輕的提示（不等運動確認）。
     // 代價是打 P/N 會誤報一次 —— 這是刻意接受的取捨：塞車與紅燈情境下
@@ -727,28 +657,6 @@ export const CONFIG = {
     logEvents: true,    // 觸發警示時把當下的判定統計量印到 console
   },
 };
-
-/** 由 α / β 推導出來的門檻（避免在程式各處重算） */
-export function derivedThresholds(cfg = CONFIG) {
-  const d = cfg.departure;
-  return {
-    zFire: -normInvLocal(d.alpha),                       // 例：α=1e-4 → 3.719
-    sprtA: Math.log((1 - d.beta) / d.alpha),             // 上門檻 → 觸發
-    sprtB: Math.log(d.beta / (1 - d.alpha)),             // 下門檻 → 歸零
-  };
-}
-
-// 避免 config 依賴 util（保持 config 為葉節點模組）
-function normInvLocal(p) {
-  // 只需要小 p 的尾端，用 Acklam 的低尾分支即可
-  const c = [-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00,
-             -2.549732539343734e+00, 4.374664141464968e+00, 2.938163982698783e+00];
-  const d = [7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00,
-             3.754408661907416e+00];
-  const q = Math.sqrt(-2 * Math.log(p));
-  return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) /
-         ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1);
-}
 
 // ---------- 網址覆寫（開發 / A/B 用）----------
 // 放在 config.js 而不是 main.js，因為 analyze.html 與 replay.html 也要吃得到 ——

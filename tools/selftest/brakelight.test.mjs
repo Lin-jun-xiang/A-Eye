@@ -403,20 +403,6 @@ console.log('=== 第三剎車燈可用時，它蓋過外側燈的判定 ===');
 }
 
 console.log('');
-console.log('=== 先驗：熄燈給 SPRT 的對數勝算比 ===');
-{
-  const det = new BrakeLightDetector(CONFIG);
-  const llr = det.priorLlr();
-  const expect = Math.log(B.pOffGivenDepart / B.pOffGivenStay);
-  console.log(`  ln(${B.pOffGivenDepart}/${B.pOffGivenStay}) = ${llr.toFixed(2)}`
-    + `（SPRT 上門檻 A = ${Math.log((1 - CONFIG.departure.beta) / CONFIG.departure.alpha).toFixed(2)}）`);
-  check('先驗值與兩個機率一致', Math.abs(llr - expect) < 1e-9);
-  check('先驗單獨不足以觸發（結構上不可能靠鬆剎車就報）',
-    llr < Math.log((1 - CONFIG.departure.beta) / CONFIG.departure.alpha),
-    `${llr.toFixed(2)} < 門檻`);
-}
-
-console.log('');
 console.log('=== 框漂移時，第三剎車燈不得被讀成熄滅 ===');
 // 2026-09-10 夜間錄影量到的：第三剎車燈裝在車頂線上，而 YOLO 的框上緣
 // 「就是」車頂線 —— 兩者重疊在同一條線上，一點餘裕都沒有。

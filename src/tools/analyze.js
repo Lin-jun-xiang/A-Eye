@@ -24,16 +24,6 @@ import { CONFIG } from '../config.js';
 import { Pipeline } from '../core/pipeline.js';
 import { Detector } from '../perception/detector.js';
 
-function loadScript(src) {
-  return new Promise((resolve, reject) => {
-    const s = document.createElement('script');
-    s.src = src;
-    s.onload = resolve;
-    s.onerror = () => reject(new Error('load fail ' + src));
-    document.head.appendChild(s);
-  });
-}
-
 export class QuickAnalyzer {
   constructor({ video, canvas, onProgress, onLog }) {
     this.video = video;
@@ -90,10 +80,6 @@ export class QuickAnalyzer {
     this.onLog('載入偵測模型...');
     const info = await detector.init();
     this.onLog(`模型 ${info.model} @${info.provider} ${info.inputSize}px`);
-
-    this.onLog('載入 OpenCV.js（約 10MB，第一次會久一點）...');
-    const cvOk = await pipeline.initCv(loadScript);
-    this.onLog(cvOk ? 'OpenCV 就緒' : '⚠️ OpenCV 載入失敗 → 只會有剎車燈事件，沒有尺度變化率判定');
 
     const events = [];
     let frames = 0, detects = 0, lastDetectTs = -Infinity;
@@ -173,10 +159,6 @@ export class QuickAnalyzer {
     const wall = (performance.now() - wall0) / 1000;
     const span = Math.max(Math.min(video.currentTime, end) - from, 1e-6);
     const st = pipeline.stats;
-    const failTotal = Object.values(st.flowFail || {}).reduce((a, b) => a + b, 0);
-    const attempted = st.flowOk + (st.flowFail?.['fg-fit-fail'] || 0)
-      + (st.flowFail?.['bg-fit-fail'] || 0) + (st.flowFail?.['bg-inconsistent'] || 0)
-      + (st.flowFail?.['fg-too-few'] || 0) + (st.flowFail?.['bg-too-few'] || 0);
 
     return {
       events,
@@ -185,11 +167,9 @@ export class QuickAnalyzer {
         frames, detects, wall,
         sampleFps: frames / span,             // 每「影片秒」處理到幾幀
         detectFps: detects / span,
-        flowOk: st.flowOk,
-        flowAttempted: attempted,             // 完成基線的量測次數（不含累積中）
-        flowFail: st.flowFail,
-        flowTotal: st.flowOk + failTotal,
-        cvOk,
+        monitorOk: st.monitorOk,
+        monitorTicks: st.monitorTicks,
+        monitorFail: st.monitorFail,
         model: `${info.model} @${info.provider} ${info.inputSize}px`,
       },
     };
@@ -215,18 +195,9 @@ export function formatReport(rep) {
   }
   lines.push('');
   lines.push('── 診斷 ──');
-  if (!s.cvOk) {
-    lines.push('OpenCV 未載入 → 沒有尺度變化率判定（只有剎車燈快路徑）');
-  } else if (s.flowAttempted === 0) {
-    lines.push('光流一次也沒有完成基線量測 → 檢查是否全程都沒有鎖定前車');
-  } else {
-    const rate = (s.flowOk / s.flowAttempted * 100).toFixed(0);
-    lines.push(`光流 ok ${s.flowOk}/${s.flowAttempted} 次完成基線的量測（${rate}%）`);
-    const fails = Object.entries(s.flowFail || {})
-      .filter(([k]) => k !== 'accumulating' && k !== 'reanchor')
-      .sort((a, b) => b[1] - a[1]);
-    if (fails.length) lines.push(`  失敗原因：${fails.map(([k, v]) => `${k}:${v}`).join('  ')}`);
-  }
+  lines.push(`逐幀監看成功 ${s.monitorOk}/${s.monitorTicks}`);
+  const fails = Object.entries(s.monitorFail || {}).sort((a, b) => b[1] - a[1]);
+  if (fails.length) lines.push(`  其餘：${fails.map(([k, v]) => `${k}:${v}`).join('  ')}`);
   lines.push(`偵測推論 ${s.detects} 次`);
   return lines.join('\n');
 }

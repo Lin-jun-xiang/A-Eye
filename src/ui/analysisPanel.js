@@ -23,9 +23,9 @@ const ROWS = [
   ['brake', '剎車燈'],
   ['chmsl', '第三剎車燈'],
   ['level', '燈位準'],
-  ['evidence', '起步證據'],
-  ['reason', '未觸發原因'],
-  ['flow', '光流'],
+  ['evidence', '前車位移'],
+  ['reason', '監看狀態'],
+  ['flow', '逐幀追蹤'],
   ['detect', '偵測'],
 ];
 
@@ -119,7 +119,7 @@ export class AnalysisPanel {
     if (st && st.targetTicks) {
       const k = hud.trackerStats;
       this._set('track', `目標新鮮 ${(st.targetFresh / st.targetTicks * 100).toFixed(0)}%`
-        + `　換手 ${st.targetChanges}（清空證據 ${st.evidenceResets}）`
+        + `　換車 ${st.targetChanges}`
         + (k ? `　偵測框 ${k.dets}→配對 ${k.matched} 新建 ${k.created}` : ''));
     } else {
       this._set('track', '--');
@@ -166,18 +166,15 @@ export class AnalysisPanel {
 
     const d = hud.departure;
     if (d) {
-      const z = Math.max(0, Math.min(1, d.z / Math.max(d.zFire, 1e-6)));
-      const l = Math.max(0, Math.min(1, d.llr / Math.max(d.sprtA, 1e-6)));
-      const ttc = isFinite(d.ttc) && d.ttc < 999 ? `  TTC ${d.ttc.toFixed(1)}s` : '';
-      this._set('evidence', `z ${bar(z)} ${(z * 100) | 0}%   LLR ${bar(l)} ${(l * 100) | 0}%${ttc}`);
-      this._set('reason', d.reason || '--');
+      this._set('evidence', `${bar(d.progress)} ${(d.shift * 100).toFixed(1)}% / 門檻 ${(d.thr * 100).toFixed(1)}%`
+        + (isFinite(d.ttc) && d.ttc < 99 ? `  TTC ${d.ttc.toFixed(1)}s` : ''));
+      this._set('reason', `${d.state} / ${d.reason}`);
     }
 
     if (st) {
-      const fails = Object.entries(st.flowFail || {}).sort((a, b2) => b2[1] - a[1]);
-      const total = st.flowOk + fails.reduce((a, [, v]) => a + v, 0);
-      const top = fails.slice(0, 2).map(([k, v]) => `${k}:${v}`).join(' ');
-      this._set('flow', `ok ${st.flowOk}/${total}${top ? '  ' + top : ''}`);
+      const top = Object.entries(st.monitorFail).sort((p, q) => q[1] - p[1]).slice(0, 2)
+        .map(([k, v]) => `${k}:${v}`).join(' ');
+      this._set('flow', `ok ${st.monitorOk}/${st.monitorTicks}  點 ${(d ? d.conf * 100 : 0).toFixed(0)}%  ${top}`);
       this._set('detect', `${st.detections} 次`
         + (detector && detector.info ? `  ${detector.info.inputSize}px @${detector.info.provider}` : ''));
     }

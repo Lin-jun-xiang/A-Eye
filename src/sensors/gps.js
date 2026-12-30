@@ -48,6 +48,12 @@ export class GpsSensor {
     this.ts = 0;
   }
 
+  /** 有新鮮的定位，只是沒有速度（iOS 停車時就是這樣回報） */
+  fixWithoutSpeed(now = performance.now()) {
+    return this.speed === null && !this.error && this.ts > 0 && now - this.ts <= this.cfg.ego.gpsStaleMs
+      && this.accuracy !== null && this.accuracy <= this.cfg.ego.gpsMaxAccuracyM;
+  }
+
   /** 目前可用的速度（m/s）；無資料或過期回 null */
   currentSpeed(now = performance.now()) {
     if (this.speed === null) return null;

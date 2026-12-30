@@ -73,15 +73,6 @@ class ReplayGps {
   }
 }
 
-function loadScript(src) {
-  return new Promise((resolve, reject) => {
-    const s = document.createElement('script');
-    s.src = src; s.onload = resolve;
-    s.onerror = () => reject(new Error('load fail ' + src));
-    document.head.appendChild(s);
-  });
-}
-
 function parseJsonl(text) {
   return text.split('\n').map((l) => l.trim()).filter(Boolean)
     .map((l) => { try { return JSON.parse(l); } catch (_) { return null; } })
@@ -141,10 +132,6 @@ export class ReplayRunner {
     this.onLog('載入偵測模型...');
     const info = await detector.init();
     this.onLog(`模型 ${info.model} @${info.provider} ${info.inputSize}px`);
-
-    this.onLog('載入 OpenCV.js...');
-    const cvOk = await pipeline.initCv(loadScript);
-    if (!cvOk) { this.onLog('❌ OpenCV 載入失敗，無法評測起步判定'); return null; }
 
     const vw = this.video.videoWidth, vh = this.video.videoHeight;
     this.canvas.width = vw;
@@ -228,7 +215,7 @@ export class ReplayRunner {
       latencyMedianMs: latencies.length ? latencies[Math.floor(latencies.length / 2)] : null,
       latencyP90Ms: latencies.length ? latencies[Math.min(latencies.length - 1, Math.floor(latencies.length * 0.9))] : null,
       latencies,
-      flowStats: pipeline.stats,
+      monitorStats: pipeline.stats,
       events,
     };
   }

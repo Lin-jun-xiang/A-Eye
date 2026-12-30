@@ -3,7 +3,7 @@
 // 用法（見 README.md）：
 //   ffmpeg -v error -i in.mp4 -ss 148 -t 18 -vf "fps=10,crop=588:940:0:0" \
 //     -pix_fmt rgba -f rawvideo pipe:1 | node run.mjs 588 940 10 148
-import { installShims, loadCv, NodeDetector, DetrDetector, frameReader } from './harness.mjs';
+import { installShims, NodeDetector, DetrDetector, frameReader } from './harness.mjs';
 import { createRequire } from 'module';
 import { CONFIG } from '../../src/config.js';
 import { Pipeline } from '../../src/core/pipeline.js';
@@ -15,13 +15,10 @@ if (!W || !H || !fps) {
   process.exit(2);
 }
 const FRAME = W * H * 4;
-const CV = process.env.CV_JS || new URL('./opencv.js', import.meta.url).pathname.replace(/^\//, '');
 // 預設與 config.js 的 modelCandidates[0] 一致，否則跑機量到的不是 app 的行為
 const MODEL = process.env.MODEL || new URL('../../models/yolov8s.onnx', import.meta.url).pathname.replace(/^\//, '');
 
 installShims();
-process.stderr.write('載入 opencv.js...\n');
-await loadCv(CV);
 process.stderr.write('載入模型...\n');
 const ort = require_('onnxruntime-node');
 // MODEL=... 指定模型；FAMILY=detr 換成 DETR 那條解碼路徑
@@ -39,7 +36,6 @@ const pipeline = new Pipeline({ cfg: CONFIG, gps: null, imu: null });
 // 影片沒有 GPS/IMU：預設讓判定自己用背景尺度率判斷自車動不動，
 // ASSUME_STILL=1 則強制假設靜止（適合只想看前車那條路徑的片段）。
 pipeline.assumeStill = process.env.ASSUME_STILL === '1';
-await pipeline.initCv(async () => {});
 
 const next = frameReader(process.stdin, FRAME);
 // DETECT_HZ=1.2 模擬實機的偵測率。這個開關的存在是一次教訓：
@@ -79,15 +75,10 @@ for (;;) {
   for (const e of evs) events.push({ t: now / 1000, kind: e.kind, text: e.text });
 
   if (f % Math.round(fps) === 0) {
-    const d = hud.departure, fl = pipeline.lastFlow, st = hud.stats;
-    console.log(`t=${(now / 1000).toFixed(1)}s  target=${hud.target ? '#' + hud.target.id : '--'}`
-      + `${hud.target ? ` ${Math.round(hud.target.box.w)}x${Math.round(hud.target.box.h)}` : ''}`
-      + `  新鮮${st.targetTicks ? (st.targetFresh / st.targetTicks * 100).toFixed(0) : '--'}%`
-      + `  ego=${hud.ego}`
-      + `  z=${d.z.toFixed(2)}/${d.zFire.toFixed(2)} LLR=${d.llr.toFixed(1)}/${d.sprtA.toFixed(1)}`
-      + ` V=${d.V.toFixed(3)} n=${d.ticks} ${d.reason}`
-      + `  flow=${fl ? (fl.ok ? `ok fg=${fl.fg.nIn}/${fl.fg.n} bg=${fl.bg.nIn}/${fl.bg.n}` : fl.reason) : '--'}`
-      + `  bbox=${pipeline.bboxScale.lastReason}`
+    const st = hud.stats;
+    console.log(`t=${(now / 1000).toFixed(1)}s  target=${hud.target ? `#${hud.target.id} ${Math.round(hud.target.box.w)}x${Math.round(hud.target.box.h)}` : '--'}`
+      + `  新鮮${st.targetTicks ? (st.targetFresh / st.targetTicks * 100).toFixed(0) : '--'}%  ego=${hud.ego}`
+      + `  ${pipeline.monitor.debugLine()}`
       + `  剎車燈=${hud.brakeState}${hud.brakeChmslUsable ? `(第三燈${hud.brakeChmslState})` : ''}`);
   }
   f++;
@@ -99,9 +90,7 @@ console.log(`幀數 ${f}（${t0.toFixed(0)}~${(t0 + (f - 1) / fps).toFixed(1)}s 
 console.log(`偵測 ${st.detections} 次，高分框 ${tk.dets} 個 → 配對 ${tk.matched} 新建 ${tk.created} 淘汰 ${tk.dropped}`);
 console.log(`低分框 ${tk.detsLow} 個 → BYTE 第二段救回 ${tk.recoveredLow}`);
 console.log(`目標新鮮 ${st.targetTicks ? (st.targetFresh / st.targetTicks * 100).toFixed(0) : '--'}%`
-  + `（${st.targetFresh}/${st.targetTicks}）　換手 ${st.targetChanges} 次（清空證據 ${st.evidenceResets} 次）`);
-const fails = Object.entries(st.flowFail || {}).sort((a, b) => b[1] - a[1]);
-console.log(`光流 ok ${st.flowOk}　失敗：${fails.map(([k, v]) => `${k}:${v}`).join(' ') || '無'}`);
-console.log(`bbox 尺度量測（光流交白卷時的第二條路）${st.bboxOk} 筆`);
+  + `（${st.targetFresh}/${st.targetTicks}）　換車 ${st.targetChanges} 次`);
+console.log(`逐幀監看成功 ${st.monitorOk}/${st.monitorTicks}　其餘：${Object.entries(st.monitorFail).map(([k, v]) => `${k}:${v}`).join(' ') || '無'}`);
 console.log(`事件 ${events.length} 個：`);
 for (const e of events) console.log(`   ${e.t.toFixed(2)}s  ${e.text}`);

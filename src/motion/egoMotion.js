@@ -74,9 +74,13 @@ export class EgoMotionEstimator {
     // 兩者都超過門檻才敢說在動；任一不成立就是靜止。
     const hasZ = bgExpZ !== null && bgExpZ !== undefined && isFinite(bgExpZ);
     const hasV = bgInvTtc !== null && bgInvTtc !== undefined && isFinite(bgInvTtc);
-    const visualStatic = hasZ
-      && !(Math.abs(bgExpZ) >= e.visualStaticZ
-           && (!hasV || Math.abs(bgInvTtc) >= e.visualStaticInvTtc));
+    // 方向也要對：自車前進只會讓背景**變大**（bgInvTtc < 0）。背景變小是
+    // 旁邊的車陣開走了 —— 綠燈的瞬間正是如此，當成「自車行駛中」就會
+    // 剛好在最該通知的時候靜音。
+    const approaching = hasV ? -bgInvTtc >= e.visualStaticInvTtc : true;
+    const stale = !!(vis && vis.ts !== undefined && now - vis.ts > e.visualFreshMs);
+    const visualStatic = hasZ && !stale
+      && !(Math.abs(bgExpZ) >= e.visualStaticZ && approaching);
     // 否決是間歇發生的（每次否決會把 dwell 計時歸零，所以下一個 tick 又從頭算），
     // 但除錯面板需要看得到「剛剛否決過」，否則這條路徑幾乎永遠不會被顯示出來
     const vetoRecent = now - this._vetoedTs < 2000;
@@ -119,8 +123,12 @@ export class EgoMotionEstimator {
     if (this.imu) {
       const imuMoving = this.imu.isMovingByImu();
       if (imuMoving !== null) {
-        this.state = imuMoving ? EgoState.MOVING : EgoState.STILL;
-        this.source = 'imu';
+        // 手持、怠速抖動、關車門都會讓加速度變異數升高；背景明確靜止就以背景為準
+        // 手持時加速度本來就大；GPS 定位正常卻給不出速度，也是停著的特徵
+        const noSpeed = !!(this.gps && this.gps.fixWithoutSpeed && this.gps.fixWithoutSpeed(now));
+        const veto = imuMoving && (visualStatic || (noSpeed && !hasZ));
+        this.state = imuMoving && !veto ? EgoState.MOVING : EgoState.STILL;
+        this.source = veto ? 'imu+vis' : 'imu';
         return this.state;
       }
     }
@@ -128,7 +136,7 @@ export class EgoMotionEstimator {
     // ---- 3) 視覺背景（最後備援）----
     // 背景在扣掉相機旋轉後仍有一致位移 → 自車在平移
     // 背景尺度率若可用，它比位移殘差更可靠（不受旋轉污染）
-    if (hasZ) {
+    if (hasZ && !stale) {
       // 與 GPS 那一路同樣的修法：進入 MOVING 要「持續」，不是一個尖峰。
       // 光流的量測本來就叢發又稀疏（實測可用率 14~27%），逐 tick 直接翻面
       // 會讓狀態每秒跳好幾次，而每一次都會讓下游的證據 coast 掉。
@@ -158,6 +166,13 @@ export class EgoMotionEstimator {
       const moving = visResid > this._visResidSigma * e.visualMoveSigma;
       this.state = moving ? EgoState.MOVING : EgoState.STILL;
       this.source = 'visual';
+      return this.state;
+    }
+
+    // 定位新鮮又精準、卻沒有速度值：手機停著時的典型回報（行駛中一定有速度）
+    if (this.gps && this.gps.fixWithoutSpeed && this.gps.fixWithoutSpeed(now)) {
+      this.state = EgoState.STILL;
+      this.source = 'gps-no-speed';
       return this.state;
     }
 

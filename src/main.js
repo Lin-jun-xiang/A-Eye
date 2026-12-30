@@ -70,17 +70,19 @@ const BTN_ICON = '<svg class="btn-icon"><use href="#logo"/></svg>';
 // lit = 有一對紅燈亮著，但還分不出是尾燈還是剎車燈（只看過一個位準）
 const BRAKE_LABEL = { on: '踩著', lit: '亮(未確認)', off: '熄', unknown: '?' };
 
-// ---------- 小工具 ----------
-function loadScript(src) {
-  return new Promise((resolve, reject) => {
-    const s = document.createElement('script');
-    s.src = src;
-    s.onload = resolve;
-    s.onerror = () => reject(new Error('script load failed: ' + src));
-    document.head.appendChild(s);
-  });
-}
+// 「現在到底有沒有在監看」必須一眼看得懂
+const MONITOR_LABEL = {
+  armed: '前車已停妥，監看起步中',
+  settling: '已鎖定前車，等待停穩',
+  gone: '前車已離開',
+  occluded: '前車被遮住，等待重新看到',
+  'low-texture': '監看中（低光模式，反應較慢）',
+  'ego-moving': '自車行駛中',
+  'no-target': '尋找前車中',
+  lost: '尋找前車中',
+};
 
+// ---------- 小工具 ----------
 function setStatus(text, active = running) {
   statusText.textContent = text;
   statusDot.className = active ? '' : 'inactive';
@@ -123,16 +125,19 @@ function onFrame(now) {
   vh = video.videoHeight;
 
   // 送一幀去 Worker（不 await：主執行緒不能被推論綁住）
-  if (detector.shouldSubmit(now)) void detector.submit(video, now);
+  if (detector.shouldSubmit(now)) {
+    pipeline.noteSubmit(video, now, vw, vh);
+    void detector.submit(video, now);
+  }
 
   const t0 = performance.now();
   const { events, hud } = pipeline.tick({ source: video, vw, vh, now });
   const t1 = performance.now();
   metrics.tickRate.mark(now);
   metrics.tickMs.push(t1 - t0);
-  if (hud.flow) {
-    metrics.flowRate.mark(now);
-    metrics.flowMs.push(pipeline.lastFlowMs);
+  if (hud.measured) {
+    metrics.monitorRate.mark(now);
+    metrics.monitorMs.push(pipeline.lastMonitorMs);
   }
 
   // 事件
@@ -146,7 +151,7 @@ function onFrame(now) {
     // 一閃即逝的徽章答不了。
     if (fileMode) analysis.addEvent(video.currentTime || 0, ev.kind, ev.text);
     if (CONFIG.debug.logEvents) {
-      console.log(`[A-Eye] ${ev.text}`, pipeline.departure.debugLine());
+      console.log(`[A-Eye] ${ev.text}`, pipeline.monitor.debugLine());
     }
   }
 
@@ -233,27 +238,17 @@ function renderBadges(hud, now) {
   }
 
   if (pipeline.enableCarDepart) {
-    // 光流還沒載好不代表什麼都不能做 —— 剎車燈快路徑不需要 OpenCV，
-    // 所以這條只是資訊，不再取代下面的追蹤徽章
-    if (!pipeline.flow.cvReady) {
-      badges.push({ type: 'idle', text: '⏳ 載入光流引擎中（剎車燈偵測已可用）' });
-    }
     if (!hud.target) {
       badges.push({ type: 'idle', text: '👀 尋找前車...' });
     } else {
       const d = hud.departure;
-      const ttc = isFinite(d.ttc) && d.ttc < 999 ? ` TTC ${d.ttc.toFixed(0)}s` : '';
-      // 量化到 5% 一格：逐幀的小數變動對「還差多少」的判讀沒有幫助，只會閃
-      const pct = Math.round(20 * Math.max(Math.min(d.z / d.zFire, 1), 0)) * 5;
+      const pct = Math.round(20 * d.progress) * 5;      // 5% 一格，避免閃爍
       badges.push({
         type: 'idle',
-        // 把「為什麼還沒報」直接寫在畫面上 —— 實車測試時手機沒有 console，
-        // 只看得到證據百分比的話，完全無法區分「訊號不足」和「某道閘門卡住」。
-        text: `🚗 追蹤前車 #${hud.target.id}｜證據 ${pct}%${ttc}｜${d.reason}`
+        text: `🚗 ${MONITOR_LABEL[d.reason] || MONITOR_LABEL[d.state] || d.reason}`
+          + (d.state === 'armed' && pct >= 20 ? ` ${pct}%` : '')
           + `｜剎車燈 ${BRAKE_LABEL[stableBrake(hud.brakeState, now)] || '?'}`
-          + (hud.brakeChmslUsable ? '(第三燈)' : '')
-          + (hud.brakePrimed ? '⚡已預備' : '')
-          + (hud.trusted ? '' : '｜⚠背景不可信'),
+          + (hud.brakePrimed ? '⚡已預備' : ''),
       });
     }
   }
@@ -342,12 +337,6 @@ async function start(videoFile = null) {
     );
 
     frames.start(onFrame);
-
-    // OpenCV 體積大（~10MB），非阻斷式載入；載好之前只是還不做起步判定
-    pipeline.initCv(loadScript).then((ok) => {
-      if (!ok) setStatus('⚠️ 光流引擎載入失敗，起步偵測停用', true);
-      else console.log('[A-Eye] OpenCV.js ready');
-    });
   } catch (e) {
     starting = false;
     running = false;

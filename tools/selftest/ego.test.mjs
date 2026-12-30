@@ -125,6 +125,7 @@ if (fails) process.exitCode = 1;
 
 console.log('');
 console.log('=== 視覺判定自車運動：顯著 ≠ 夠大 ===');
+// 註：bgInvTtc < 0 = 背景逼近 = 自車前進；> 0 = 背景遠離（旁邊的車陣開走）。
 // 2026-09-10 實測面板：`bgExpZ=8.0`、門檻 4.0 → ego=moving(visual-scale)
 //   → canAlert=false → departure.update() 每 tick 走 reset()
 //   → `V=0.000±100.000 n=0 ego-moving`，整個起步判定無聲關閉。
@@ -142,7 +143,7 @@ console.log('=== 視覺判定自車運動：顯著 ≠ 夠大 ===');
   // (a) 實測那一組：z 很顯著，但物理上等於不動
   {
     const ego = mk();
-    ego.update(1000, { resid: null, bgExpZ: 8.0, bgInvTtc: 0.01 });
+    ego.update(1000, { resid: null, bgExpZ: 8.0, bgInvTtc: -0.01 });
     check('z=8.0 但背景 TTC 100 秒 → 判定靜止（警示不該被靜音）',
       ego.state === EgoState.STILL, `state=${ego.state} source=${ego.source}`);
     check('→ canAlert 為真', ego.canAlert);
@@ -151,7 +152,7 @@ console.log('=== 視覺判定自車運動：顯著 ≠ 夠大 ===');
   // (b) 真的在動：兩個條件都成立
   {
     const ego = mk();
-    ego.update(1000, { resid: null, bgExpZ: 8.0, bgInvTtc: 0.30 });
+    for (let t = 1000; t <= 1600; t += 100) ego.update(t, { resid: null, bgExpZ: 8.0, bgInvTtc: -0.30 });
     check('z=8.0 且背景 TTC 3.3 秒 → 判定行駛中', ego.state === EgoState.MOVING,
       `state=${ego.state}`);
     check('→ canAlert 為假（行駛中不該報前車起步）', !ego.canAlert);
@@ -160,7 +161,7 @@ console.log('=== 視覺判定自車運動：顯著 ≠ 夠大 ===');
   // (c) 物理量大但完全不顯著（雜訊）→ 不該說在動
   {
     const ego = mk();
-    ego.update(1000, { resid: null, bgExpZ: 1.2, bgInvTtc: 0.40 });
+    ego.update(1000, { resid: null, bgExpZ: 1.2, bgInvTtc: -0.40 });
     check('物理量大但 z 只有 1.2（雜訊）→ 仍判定靜止',
       ego.state === EgoState.STILL, `state=${ego.state}`);
   }
@@ -168,17 +169,45 @@ console.log('=== 視覺判定自車運動：顯著 ≠ 夠大 ===');
   // (d) 光流變準（σ 減半 → z 加倍）不得改變物理結論
   {
     const a = mk(), b = mk();
-    a.update(1000, { resid: null, bgExpZ: 6.0, bgInvTtc: 0.02 });
-    b.update(1000, { resid: null, bgExpZ: 60.0, bgInvTtc: 0.02 });   // 光流準 10 倍
+    a.update(1000, { resid: null, bgExpZ: 6.0, bgInvTtc: -0.02 });
+    b.update(1000, { resid: null, bgExpZ: 60.0, bgInvTtc: -0.02 });   // 光流準 10 倍
     check('同一個物理靜止，z 從 6 變成 60，結論不變',
       a.state === b.state && a.state === EgoState.STILL,
       `${a.state} / ${b.state}`);
   }
 
+  // (d2) 綠燈瞬間旁邊的車陣一起開走 → 背景**縮小**。這不是自車在動，
+  //      當成行駛中就會剛好在最該通知的時候靜音。
+  {
+    const ego = mk();
+    for (let t = 1000; t <= 2000; t += 100) ego.update(t, { resid: null, bgExpZ: -20, bgInvTtc: 0.30 });
+    check('背景在遠離（車陣開走）→ 仍是靜止、可以警示', ego.canAlert, `state=${ego.state}`);
+  }
+
+  // (d3) 過期的視覺證據不能一直把自車鎖在「行駛中」
+  {
+    const ego = mk();
+    const v = { ts: 1000, resid: null, bgExpZ: 9, bgInvTtc: -0.3 };
+    for (let t = 1000; t <= 2000; t += 100) ego.update(t, v);
+    const before = ego.state;
+    for (let t = 2100; t <= 4000; t += 100) ego.update(t, v);
+    check('視覺證據過期 → 不再宣稱行駛中', before === EgoState.MOVING && ego.state !== EgoState.MOVING,
+      `${before} → ${ego.state}`);
+  }
+
+  // (d4) 手持抖動讓 IMU 說在動，但背景明確靜止 → 相信背景
+  {
+    const ego = new EgoMotionEstimator(cfg, null, { isMovingByImu: () => true });
+    ego.update(1000, { ts: 1000, resid: null, bgExpZ: 1, bgInvTtc: 0 });
+    check('IMU 說在動、背景靜止 → 靜止', ego.state === EgoState.STILL, ego.source);
+    ego.update(1100, null);
+    check('IMU 說在動、沒有視覺證據 → 行駛中', ego.state === EgoState.MOVING, ego.source);
+  }
+
   // (e) 沒有 bgInvTtc（舊介面）時退回只看 z —— 不能因為缺欄位就崩掉
   {
     const ego = mk();
-    ego.update(1000, { resid: null, bgExpZ: 8.0 });
+    for (let t = 1000; t <= 1600; t += 100) ego.update(t, { resid: null, bgExpZ: 8.0 });
     check('舊介面（只有 bgExpZ）仍可運作', ego.state === EgoState.MOVING,
       `state=${ego.state}`);
   }
@@ -190,8 +219,8 @@ console.log('=== 視覺判定要有 dwell：單一雜訊 tick 不得翻面 ===')
 // 都讓下游的起步證據歸零（t=48s n=7 → t=49s n=0）。
 {
   const ego = new EgoMotionEstimator(CONFIG, null, null);
-  const still = { resid: null, bgExpZ: 1.0, bgInvTtc: 0.005 };
-  const move = { resid: null, bgExpZ: 9.0, bgInvTtc: 0.30 };
+  const still = { resid: null, bgExpZ: 1.0, bgInvTtc: -0.005 };
+  const move = { resid: null, bgExpZ: 9.0, bgInvTtc: -0.30 };
   let t = 0;
   for (; t < 2000; t += 100) ego.update(t, still);
   check('先穩定在靜止', ego.state === EgoState.STILL);
