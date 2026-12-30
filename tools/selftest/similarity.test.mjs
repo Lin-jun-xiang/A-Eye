@@ -1,17 +1,12 @@
 // 相似變換擬合的行為測試
 //
-// 這個估計量原本委託給 cv.estimateAffinePartial2D，而**官方 opencv.js 根本沒有
-// 編入那個函式**（opencv/opencv#20538）→ 每次呼叫都丟例外 → 尺度變化率這條路
-// 從 v7 寫出來就沒運作過一次。實車路測的面板證實了：flow ok 0/225 fg-fit-fail:41
-//
-// 改成純 JS 的閉式解之後，它終於可以被離線測試。重點不只是「解對不對」，
-// 而是**它報出來的 σ_s 誠不誠實** —— 整個 SPRT 的門檻都建立在這個標準誤上，
-// 如果 σ_s 低報，誤警率就會遠高於設定的 α。
+// 起步門檻直接建立在尺度估計上，所以要驗三件事：解對不對、
+// 回報的標準誤誠不誠實、以及大量離群點（機車從車前穿過）時會不會被拉歪。
 
-import { fitSimilarity } from '../../src/motion/opticalFlow.js';
-import { CONFIG } from '../../src/config.js';
+import { fitSimilarity } from '../../src/motion/similarity.js';
 
-const F = CONFIG.flow;
+// 容差取測試雜訊的 3σ 以上，才不會截斷殘差分布
+const F = { tolPx: 2.5 };
 let seed = 12345;
 const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
 const gauss = () => {
@@ -55,7 +50,7 @@ console.log('=== 無雜訊時應精確還原 ===');
 }
 
 console.log('');
-console.log('=== 回報的 σ_s 必須與實際散布一致（SPRT 的門檻靠它）===');
+console.log('=== 回報的 σ_s 必須與實際散布一致===');
 for (const [n, noise] of [[20, 0.3], [40, 0.3], [80, 0.3], [40, 0.8]]) {
   const trials = 400;
   let sum = 0, sum2 = 0, sigSum = 0;
@@ -75,11 +70,11 @@ for (const [n, noise] of [[20, 0.3], [40, 0.3], [80, 0.3], [40, 0.8]]) {
 }
 
 console.log('');
-console.log('=== 20% 離群點下仍要還原尺度（MAD 剔除）===');
+console.log('=== 45% 離群點下仍要還原尺度（RANSAC）===');
 {
   let worst = 0;
   for (let k = 0; k < 100; k++) {
-    const { prev, next } = makePair(60, 0.97, 0.01, 2, 1, 0.3, 0.20);
+    const { prev, next } = makePair(60, 0.97, 0.01, 2, 1, 0.3, 0.45);
     const f = fitSimilarity(prev, next, F);
     worst = Math.max(worst, Math.abs(f.s - 0.97));
   }

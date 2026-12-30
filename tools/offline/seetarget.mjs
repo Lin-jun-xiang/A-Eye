@@ -1,18 +1,17 @@
 // 傾印「畫面上那個目標框」逐 tick 的變化 + track 生死
-import { installShims, loadCv, DetrDetector, frameReader } from './harness.mjs';
+import { installShims, DetrDetector, frameReader } from './harness.mjs';
 import { createRequire } from 'module';
 import { CONFIG } from '../../src/config.js';
 import { Pipeline } from '../../src/core/pipeline.js';
 const require_ = createRequire(import.meta.url);
 const [W,H,fps,t0] = process.argv.slice(2,6).map(Number);
 installShims();
-await loadCv(new URL('./opencv.js', import.meta.url).pathname.replace(/^\//,''));
 const ort = require_('onnxruntime-node');
 CONFIG.detector.family='detr';
 const det=new DetrDetector(CONFIG,new URL('../../models/detr-resnet-50-fp16.onnx',import.meta.url).pathname.replace(/^\//,''),ort);
 await det.init();
 const pipeline=new Pipeline({cfg:CONFIG,gps:null,imu:null});
-pipeline.assumeStill=true; await pipeline.initCv(async()=>{});
+pipeline.assumeStill=true;
 const next=frameReader(process.stdin,W*H*4);
 const detGap=1000/(Number(process.env.DETECT_HZ)||CONFIG.loop.detectHz);
 let lastDet=-Infinity,f=0,prevIds=new Set();

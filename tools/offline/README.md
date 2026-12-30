@@ -2,7 +2,7 @@
 
 用 node 直接跑 `src/core/pipeline.js`，把每一步的內部狀態印出來。
 與 `replay.html` / `analyze.html` 跑的是**同一份 pipeline**，差別只在執行環境：
-這裡用 `onnxruntime-node` 跑 YOLO、用 node 載入 `opencv.js`。
+這裡用 `onnxruntime-node` 跑偵測器。
 
 ## 為什麼需要它
 
@@ -17,16 +17,15 @@
 
 ## 前置作業
 
-兩個依賴都**不進 repo**，避免讓這個專案背上 npm 依賴：
+依賴**不進 repo**，避免讓這個專案背上 npm 依賴：
 
 ```bash
 cd tools/offline
 npm init -y
-npm i onnxruntime-node                                  # 約 100MB
-curl -o opencv.js https://docs.opencv.org/4.9.0/opencv.js   # 約 10MB
+npm i onnxruntime-node      # 約 100MB
 ```
 
-`models/yolov8n.onnx` 已經在 repo 裡，不需要另外準備。
+（要拿 v7 舊版當 `tools/bench` 的對照組才另外需要 `opencv.js`。）
 
 ## 用法
 
@@ -45,8 +44,7 @@ ffmpeg -v error -i in.mp4 -ss 148 -t 18 \
 | | |
 |---|---|
 | `ASSUME_STILL=1` | 強制假設自車靜止。不設的話由背景尺度變化率自己判斷 |
-| `CV_JS=...` | opencv.js 的路徑（預設 `./opencv.js`） |
-| `MODEL=...` | onnx 模型路徑（預設 `../../models/yolov8n.onnx`） |
+| `MODEL=...` | onnx 模型路徑（預設依 `config.js` 的 `detector.family`） |
 
 **注意 `-ss` 的位置**：`-ss` 放在 `-i` **前面**是快速搜尋，會吸附到最近的關鍵幀 ——
 實測在這支影片上偏移了 5~6 秒。那會讓你分析到完全不同的時段而毫無察覺
@@ -68,28 +66,17 @@ ffmpeg -v error -ss 158 -i in.mp4 -t 14 ...      # ❌ 會吸附到關鍵幀
 每秒印一行內部狀態，最後是總結：
 
 ```
-t=157.0s  target=#12 331x240  新鮮61%  ego=still  z=2.25/3.72 LLR=2.1/9.2 V=0.002 n=2
-          below-min-ttc  flow=ok fg=48/62 bg=31/44  剎車燈=on(第三燈on)
-
-===== 總結 =====
-幀數 180（148~165.9s @10fps）
-偵測 90 次，偵測框 141 個 → 配對 120 新建 21 淘汰 19
-目標新鮮 62%（107/172）　換手 15 次（清空證據 15 次）
-光流 ok 21　失敗：reanchor:64 accumulating:59 fg-too-few:15 bg-too-few:9
-事件 0 個
+t=5.0s  target=#1 212x165  新鮮100%  ego=still  起步 armed/watching 位移=0.1%/3.5% V=0.001 雜訊=0.05% 點=70/70 背景=49  剎車燈=on
 ```
-
-怎麼讀：
 
 | 欄位 | 看什麼 |
 |---|---|
-| `偵測框 → 配對 / 新建` | 偵測框少 → 偵測器的問題；框多但配對少 → 關聯門檻的問題 |
-| `目標新鮮 %` | 目標有多少比例的 tick 是剛被偵測更新過的（其餘是 KF 外推） |
-| `換手 N 次（清空證據 M）` | 前車選取有多不穩。每次清空都會讓證據從零開始 |
-| `光流 ok / 失敗原因` | `fg-too-few` = 目標沒有紋理；`bg-too-few` = 背景沒有紋理；`reanchor` 過多通常是前兩者造成的連鎖反應 |
-| `flow=ok fg=a/b bg=c/d` | 通過檢核的點數 / 撒出的點數 |
+| `armed/watching` | 狀態／原因。一直停在 `settle` = 前車沒被認定停穩；`idle/no-target` = 沒選到前車 |
+| `位移 a/b` | 前車已縮小的比例 / 觸發門檻 |
+| `點 a/b` | 還對得上關鍵幀的點數；驟降 = 被遮住 |
+| `背景` | 可用的背景點數，`無` 時自車是否靜止只能靠 GPS / IMU |
 
-## 三個會靜默無限等待的坑
+## 載入 opencv.js（舊版對照組）時三個會靜默無限等待的坑
 
 如果自己改這個跑機，這三個都會讓程式卡住而不報錯：
 

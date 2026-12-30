@@ -189,7 +189,9 @@ export class ImuSensor {
    * 同時維護一個「本次行程觀察到的最安靜狀態」——這是靜止基線的自助
    * (bootstrap) 來源：GPS 在紅燈停車時經常回傳 null，如果只靠 GPS 教基線，
    * 就會出現「等不到 GPS 教 → IMU 無基線 → 自車狀態永遠 unknown → 永不警示」
-   * 的死結。最小值會以每次取樣 +2% 的速度緩慢上漂，讓它能適應環境變化。
+   * 的死結。最小值每秒上漂 1%，讓它能適應環境變化。
+   * （舊版是「每次呼叫 +2%」—— 每秒 30 次就是每秒 +80%，行駛幾秒後基線就
+   *   追上行駛中的震動，於是永遠判不出「在動」。）
    */
   accelVariance() {
     const s = this.samples;
@@ -203,9 +205,11 @@ export class ImuSensor {
     if (mags.length < 8) return null;
     const v = variance(mags);
     this.lastAccelVar = v;
+    const dt = this._minTs === undefined ? 0 : Math.max(0, Math.min((t1 - this._minTs) / 1000, 5));
+    this._minTs = t1;
     this.minAccelVar = this.minAccelVar === null
       ? v
-      : Math.min(v, this.minAccelVar * 1.02 + 1e-6);
+      : Math.min(v, this.minAccelVar * (1 + 0.01 * dt) + 1e-6 * dt);
     return v;
   }
 

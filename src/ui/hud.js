@@ -35,10 +35,10 @@ export class Metrics {
     this.frameRate = new RateMeter();
     this.tickRate = new RateMeter();
     this.detectRate = new RateMeter();
-    this.flowRate = new RateMeter();
+    this.monitorRate = new RateMeter();
 
     this.tickMs = new Ema();
-    this.flowMs = new Ema();
+    this.monitorMs = new Ema();
     this.drawMs = new Ema();
     this.lightMs = new Ema();
     this.detPre = new Ema();
@@ -61,9 +61,9 @@ export class Metrics {
       frameHz: this.frameRate.hz(now),
       tickHz: this.tickRate.hz(now),
       detectHz: this.detectRate.hz(now),
-      flowHz: this.flowRate.hz(now),
+      monitorHz: this.monitorRate.hz(now),
       tickMs: this.tickMs.value,
-      flowMs: this.flowMs.value,
+      monitorMs: this.monitorMs.value,
       drawMs: this.drawMs.value,
       inferMs: this.detInfer.value,
       latencyMs: this.detLatency.value,
@@ -117,10 +117,10 @@ export class DebugPanel {
     const lines = [];
     lines.push(
       `frame ${s.frameHz.toFixed(1)}Hz | tick ${s.tickHz.toFixed(1)}Hz`
-      + ` | flow ${s.flowHz.toFixed(1)}Hz | det ${s.detectHz.toFixed(1)}Hz`
+      + ` | 監看 ${s.monitorHz.toFixed(1)}Hz | det ${s.detectHz.toFixed(1)}Hz`
     );
     lines.push(
-      `tick ${metrics.tickMs.str()}ms (flow ${metrics.flowMs.str()} draw ${metrics.drawMs.str()})`
+      `tick ${metrics.tickMs.str()}ms (監看 ${metrics.monitorMs.str()} draw ${metrics.drawMs.str()})`
     );
     lines.push(
       `yolo pre ${metrics.detPre.str()} infer ${metrics.detInfer.str()}`
@@ -132,10 +132,10 @@ export class DebugPanel {
     lines.push('─'.repeat(34));
     for (const l of pipeline.debugLines()) lines.push(l);
     const st = pipeline.stats;
-    const fails = Object.entries(st.flowFail || {})
+    const fails = Object.entries(st.monitorFail || {})
       .sort((a, b) => b[1] - a[1]).slice(0, 3)
       .map(([k, v]) => `${k}:${v}`).join(' ');
-    lines.push(`flow ok ${st.flowOk}/${st.flowOk + Object.values(st.flowFail || {}).reduce((a, b) => a + b, 0)}`
+    lines.push(`監看 ok ${st.monitorOk}/${st.monitorTicks}`
       + (fails ? ` | ${fails}` : ''));
     for (const l of extra) lines.push(l);
 

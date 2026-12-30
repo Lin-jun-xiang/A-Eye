@@ -2,7 +2,7 @@
 // Overlay 繪製
 // =============================================
 // 只負責畫，不做任何判定。除了框以外還畫出幾個「看得見的內部狀態」：
-// 地平線、走廊、光流 ROI、以及起步證據的進度條 ——
+// 地平線、走廊、以及起步位移的進度條 ——
 // 在手機上實測時，看得見證據怎麼累積才有可能除錯。
 
 const CLASS_NAME = { 2: 'car', 5: 'bus', 7: 'truck', 9: 'light' };
@@ -100,16 +100,6 @@ export class Overlay {
       this._drawBox(hud.light.box, { color: c, width: 2.5 });
     }
 
-    // 光流 ROI（debug）
-    if (debug && hud.lastFlow && hud.lastFlow.roi) {
-      const r = hud.lastFlow.roi;
-      this._drawBox({ x: r.x, y: r.y, w: r.w, h: r.h }, {
-        color: hud.trusted ? 'rgba(56,189,248,0.8)' : 'rgba(239,68,68,0.8)',
-        width: 1.5, dash: [4, 4],
-        label: `ROI ${r.w}x${r.h} @${(r.scale * 100).toFixed(0)}%`,
-      });
-    }
-
     // 剎車燈取樣區（debug）
     if (debug && hud.target) this._drawLampRois(hud);
 
@@ -203,35 +193,18 @@ export class Overlay {
       { color: 'rgba(255,255,255,0.3)', width: 1, dash: [2, 3] });
   }
 
-  /** 把「證據累積到哪了」畫成兩條進度條：KF 的 z 與 SPRT 的 LLR */
+  /** 前車已前進的量 / 觸發門檻。灰 = 還沒停穩，藍 = 監看中，綠 = 已起步 */
   _drawEvidence(hud) {
     const d = hud.departure;
     const ctx = this.ctx;
     const box = hud.target.box;
     const [x, y] = this._pt(box.x, box.y + box.h);
     const w = Math.max(box.w * this.map.scale, 90);
-
-    const bars = [
-      { label: 'z', v: d.z / Math.max(d.zFire, 1e-6), color: '#38bdf8' },
-      { label: 'LLR', v: d.llr / Math.max(d.sprtA, 1e-6), color: '#a78bfa' },
-    ];
     ctx.save();
-    ctx.font = '9px system-ui, sans-serif';
-    bars.forEach((b, i) => {
-      const by = y + 6 + i * 11;
-      const frac = Math.max(0, Math.min(1, b.v));
-      ctx.fillStyle = 'rgba(0,0,0,0.5)';
-      ctx.fillRect(x, by, w, 7);
-      ctx.fillStyle = frac >= 1 ? '#4ade80' : b.color;
-      ctx.fillRect(x, by, w * frac, 7);
-      ctx.fillStyle = 'rgba(255,255,255,0.85)';
-      ctx.fillText(b.label, x + w + 4, by + 7);
-    });
-    const ttc = isFinite(d.ttc) && d.ttc < 999 ? `TTC ${d.ttc.toFixed(1)}s` : '';
-    if (ttc) {
-      ctx.fillStyle = 'rgba(255,255,255,0.7)';
-      ctx.fillText(ttc, x, y + 6 + bars.length * 11 + 8);
-    }
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    ctx.fillRect(x, y + 6, w, 7);
+    ctx.fillStyle = d.state === 'gone' ? '#4ade80' : d.state === 'armed' ? '#38bdf8' : 'rgba(148,163,184,0.6)';
+    ctx.fillRect(x, y + 6, w * (d.state === 'armed' ? Math.max(d.progress, 0.03) : d.state === 'gone' ? 1 : 0.03), 7);
     ctx.restore();
   }
 }

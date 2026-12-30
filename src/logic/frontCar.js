@@ -33,6 +33,10 @@ export class FrontCarSelector {
     // 所以用極慢的速率線上學習，並夾在 ±0.15 內防止跑掉。
     this.laneCenterX = 0.5;
     this.horizon = cfg.frontCar.horizonFallback;
+    // 只有 IMU 真的量到地平線才算「已知」。手持時預設值可以差到半個畫面，
+    // 拿它當硬條件會把真前車排除掉、只剩儀表板合格。
+    this.horizonKnown = false;
+    this.lastCleanTs = -Infinity;    // 最近一次看到「沒被畫面切掉的本車道車」
     this.aspect = 9 / 16;       // vh/vw，每 tick 由實際影像尺寸更新
 
     // 自車結構黑名單。用「畫面上的區域」而不是 track id 記錄 ——
@@ -58,6 +62,7 @@ export class FrontCarSelector {
   /** 更新地平線估計（有 IMU 就用 IMU，沒有就用 config fallback） */
   setHorizon(ratio) {
     if (ratio !== null && isFinite(ratio)) {
+      this.horizonKnown = true;
       this.horizon = 0.9 * this.horizon + 0.1 * clamp(ratio, 0.1, 0.8);
     }
   }
@@ -76,18 +81,31 @@ export class FrontCarSelector {
   }
 
   /**
-   * 走廊權重 0~1：在走廊內 = 1，走廊外以高斯衰減。
-   * 用 bbox 底邊中心（車輪接地點）判斷，不是幾何中心 —— 這才是車在路面上的位置。
+   * 本車道權重 0~1，用**車寬**當尺：
+   *   橫向偏移(px) = f·X/Z，車寬(px) = f·W/Z → 偏移 / 車寬 = X / W
+   * 焦距、距離、相機高度全部消掉。舊版用「底邊到地平線」推車道寬，
+   * 底邊被儀表板遮住或地平線猜錯時就整個偏掉，而且鄰車（3.2m 外）仍拿到
+   * 0.7 的權重 —— 只要它比前車近一點就會搶走目標。
    */
   corridorWeight(box, vw, vh) {
     this.aspect = vh / vw;
-    const bx = (box.x + box.w / 2) / vw;
-    const byr = (box.y + box.h) / vh;
-    const hw = this.halfWidthAt(byr, this.aspect);
-    const d = Math.abs(bx - this.laneCenterX) / Math.max(hw, 1e-3);
-    if (d <= 1) return 1;
-    const t = (d - 1) / this.cfg.frontCar.corridorSoftness;
+    const f = this.cfg.frontCar;
+    // 斜停或橫向的車，框寬是「車身長度」而不是車寬 → 用高度夾住（車尾寬高比 ≈ 1.1~1.3）
+    const wCar = Math.min(box.w, 1.3 * box.h);
+    const u = Math.abs(box.x + box.w / 2 - this.laneCenterX * vw) / Math.max(wCar, 1);
+    if (u <= f.laneInner) return 1;
+    const t = (u - f.laneInner) / f.laneSoftness;
     return Math.exp(-0.5 * t * t);
+  }
+
+  /**
+   * 很寬、又被畫面側邊或下緣切掉的框：幾乎都是儀表板、方向盤或引擎蓋。
+   * 也可能是貼得很近、鏡頭又沒對正的前車，所以不能無條件排除 ——
+   * 最近看過完整的本車道車就排除它，否則保留但降權。
+   */
+  isClippedWide(box, vw, vh) {
+    const c = this.cfg.frontCar.edgeClipFrac * vw;
+    return box.w > 0.5 * vw && (box.x <= c || box.x + box.w >= vw - c || box.y + box.h >= vh - c);
   }
 
   /** 硬性資格：只保留幾何上真的不可能是前車的排除條件 */
@@ -105,11 +123,11 @@ export class FrontCarSelector {
     // 真前車近到佔滿整個畫面寬時也會被此規則排除 —— 那個距離下本來就
     // 什麼都量不了，排除是正確行為（tracker 會 coast，離開後自動恢復）。
     {
-      const clip = this.cfg.bboxScale.edgeClipPx;
+      const clip = f.edgeClipFrac * vw;
       if (box.x <= clip && box.x + box.w >= vw - clip) return false;
     }
     // (1) 底邊必須在地平線下方（車輪不可能在地平線之上）
-    if ((box.y + box.h) / vh <= this.horizon) return false;
+    if (this.horizonKnown && (box.y + box.h) / vh <= this.horizon) return false;
     // (2) 面積太小 → 太遠，量測不可靠
     if ((box.w * box.h) / (vw * vh) < f.minAreaRatio) return false;
     // (3) 命中已學到的自車結構區域（由「行駛中卻完全不動」這個物理性質學來）
@@ -141,7 +159,7 @@ export class FrontCarSelector {
     }
 
     // (b) w/Δy 的高側離群。參考值 = 車寬 / 相機高度（兩個公尺數，焦距已消掉）
-    const r = this.groundRatio(box, vw, vh);
+    const r = this.horizonKnown ? this.groundRatio(box, vw, vh) : null;
     if (r !== null) {
       const f = this.cfg.frontCar;
       const expected = f.vehicleWidthM / Math.max(f.cameraHeightM, 0.1);
@@ -315,11 +333,17 @@ export class FrontCarSelector {
     // 「stale」的意義本來就是「比一個偵測週期舊」，不是「比 400ms 舊」。
     const staleHalfLife = Math.max(this.cfg.frontCar.plausibility.staleHalfLifeMs, detIntervalMs);
 
+    const ok = (tr) => this.isCandidate(tr.boxAt(now), vw, vh) && this.isCandidate(tr.lastBox, vw, vh);
+    if (tracks.some((tr) => ok(tr) && !this.isClippedWide(tr.lastBox, vw, vh)
+        && this.corridorWeight(tr.lastBox, vw, vh) > 0.5)) this.lastCleanTs = now;
+
     for (const tr of tracks) {
       const box = tr.boxAt(now);
-      if (!this.isCandidate(box, vw, vh)) continue;
+      if (!ok(tr)) continue;
+      const wide = this.isClippedWide(tr.lastBox, vw, vh);
+      if (wide && now - this.lastCleanTs < this.cfg.frontCar.cleanMemoryMs) continue;
 
-      const cw = this.corridorWeight(box, vw, vh);
+      const cw = this.corridorWeight(box, vw, vh) * (wide ? 0.15 : 1);
       const lw = laneWeightFn ? laneWeightFn(box) : null;
       const laneW = (lw === null || lw === undefined) ? 1 : (0.5 + 0.5 * lw);
       const plaus = this.plausibility(box, vw, vh);

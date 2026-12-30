@@ -208,6 +208,7 @@ console.log('=== 自車結構（引擎蓋／儀表板被 YOLO 認成 car）不�
   const car = project(8, 0);
   const sel = new FrontCarSelector(CONFIG);
   sel.aspect = VH / VW;
+  sel.horizonKnown = true;          // 支架工況：IMU 已量到地平線
 
   // 鏡像 select() 的實際排序公式：proximity = 影像寬度（2026-09-11 起，
   // 底邊高度被證明會被自車內裝遮擋污染 —— 詳見 frontCar.js 的說明）

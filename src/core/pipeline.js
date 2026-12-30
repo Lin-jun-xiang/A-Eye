@@ -15,9 +15,7 @@
 import { CONFIG } from '../config.js';
 import { iou } from '../util/math.js';
 import { Tracker } from '../tracking/tracker.js';
-import { OpticalFlow } from '../motion/opticalFlow.js';
-import { BboxScaleEstimator } from '../motion/bboxScale.js';
-import { DepartureDetector } from '../motion/departure.js';
+import { StandstillMonitor, WidthWatch } from '../motion/standstill.js';
 import { EgoMotionEstimator, EgoState } from '../motion/egoMotion.js';
 import { FrontCarSelector } from '../logic/frontCar.js';
 import { TrafficLightDetector } from '../logic/trafficLight.js';
@@ -30,9 +28,7 @@ export class Pipeline {
     this.imu = imu;
 
     this.tracker = new Tracker(cfg);
-    this.flow = new OpticalFlow(cfg);
-    this.bboxScale = new BboxScaleEstimator(cfg);
-    this.departure = new DepartureDetector(cfg);
+    this.monitor = new StandstillMonitor(cfg);
     // ---- 手動鎖定 ----
     // pinnedId = 使用者點選的 track；pinnedBox = 最後一次看到它的框
     //（track id 斷掉重建時，用「新框蓋在原框上」的幾何事實接回 ——
@@ -42,11 +38,10 @@ export class Pipeline {
     this.pinnedBox = null;
     this.pinnedLostTs = 0;
     this.lastNow = 0;
-    // 候選平行起步判定（見 tick() 的 4.5 節）：trackId -> { bs, dep }。
-    // 目標本人不在這裡面，它走 this.departure 那條含光流的主路徑。
-    this.candDeparture = new Map();
-    // 管線級的警示冷卻。每個候選的 DepartureDetector 各有自己的 lastFireTs，
-    // 沒有這一層的話「同一次起步」會被多個候選各報一次。
+    // 備援判定：trackId -> WidthWatch（見 tick() 的 4.5 節）
+    this.widthWatch = new Map();
+    // 管線級的警示冷卻。主路徑與備援各自判定，
+    // 沒有這一層的話「同一次起步」會被報兩次。
     this.lastDepartFireTs = -Infinity;
     this.ego = new EgoMotionEstimator(cfg, gps, imu);
     this.frontCar = new FrontCarSelector(cfg);
@@ -59,9 +54,8 @@ export class Pipeline {
     // 這是一個「明確宣告的假設」而不是靜默的行為改變 —— hud 會把它傳給 UI 顯示。
     this.assumeStill = false;
 
-    this.lastFlow = null;
-    this.lastFlowTs = 0;
-    this.lastFlowMs = 0;
+    this.lastMonitorTs = 0;
+    this.lastMonitorMs = 0;
     this.lastDetTs = 0;
     this.detIntervalMs = 0;
     this.brakeStale = false;
@@ -73,27 +67,22 @@ export class Pipeline {
     this.lastTickTs = 0;
     // 給 egoMotion 的視覺證據（上一個 tick 算出來的，因為 ego 判定在光流之前）
     this.visEvidence = null;
-    this.imuDisagree = 0;
-    this.trusted = true;
     this.target = null;
     this.lastTargetBox = null;
-    this.lastTargetTs = 0;
-    this.stats = {
-      ticks: 0, flowOk: 0, bboxOk: 0, flowFail: {}, detections: 0,
-      targetTicks: 0, targetFresh: 0, targetChanges: 0, evidenceResets: 0,
-    };
+    this.stats = this._freshStats();
   }
 
-  async initCv(loadScript) {
-    return this.flow.loadCv(loadScript);
+  _freshStats() {
+    return {
+      ticks: 0, detections: 0, monitorTicks: 0, monitorOk: 0, monitorFail: {},
+      targetTicks: 0, targetFresh: 0, targetChanges: 0,
+    };
   }
 
   reset() {
     this.tracker.reset();
-    this.flow.reset();
-    this.bboxScale.reset();
-    this.departure.reset();
-    this.candDeparture.clear();
+    this.monitor.reset();
+    this.widthWatch.clear();
     this.lastDepartFireTs = -Infinity;
     this.pinnedId = null;
     this.pinnedBox = null;
@@ -104,8 +93,7 @@ export class Pipeline {
     this.light.reset();
     this.lampEvidence.clear();
     this.lastBrakeTs = 0;
-    this.lastFlow = null;
-    this.lastFlowTs = 0;
+    this.lastMonitorTs = 0;
     this.lastDetTs = 0;
     this.detIntervalMs = 0;
     this.brakeStale = false;
@@ -113,11 +101,12 @@ export class Pipeline {
     this.visEvidence = null;
     this.target = null;
     this.lastTargetBox = null;
-    this.lastTargetTs = 0;
-    this.stats = {
-      ticks: 0, flowOk: 0, bboxOk: 0, flowFail: {}, detections: 0,
-      targetTicks: 0, targetFresh: 0, targetChanges: 0, evidenceResets: 0,
-    };
+    this.stats = this._freshStats();
+  }
+
+  /** 送出偵測時呼叫：留下那一幀，結果回來時才對得上位置 */
+  noteSubmit(source, ts, vw, vh) {
+    if (this.enableCarDepart) this.monitor.noteSubmit(source, ts, vw, vh);
   }
 
   /** 偵測結果抵達（帶著它自己的影像時間戳，可能已延遲數百毫秒） */
@@ -150,7 +139,7 @@ export class Pipeline {
     if (car !== undefined) {
       this.enableCarDepart = car;
       if (!car) {
-        this.departure.reset(); this.flow.reset(); this.frontCar.reset();
+        this.monitor.reset(); this.widthWatch.clear(); this.frontCar.reset();
         this.brake.reset(); this.lampEvidence.clear();
       }
     }
@@ -238,16 +227,10 @@ export class Pipeline {
     this.lastVw = vw; this.lastVh = vh;
 
     // ---- 1) 地平線（IMU 重力向量）----
-    // 注意單位：RLS 學到的增益是「rad → ROI 像素」，因為它是用 ROI 座標的
-    // 背景位移訓練的。要用在整張影像上，必須除以 roiScale 換回影像像素。
     if (this.imu) {
-      const fRoi = this.imu.focalPxEstimate();
-      if (fRoi) {
-        const roiScale = this.flow.roiScale > 0 ? this.flow.roiScale : 1;
-        const fVideo = fRoi / roiScale;
-        const hr = this.imu.horizonRatio(fVideo, vh);
-        if (hr !== null) this.frontCar.setHorizon(hr);
-      }
+      const f = this.imu.focalPxEstimate();      // 影像像素（背景位移以影像座標回報）
+      const hr = f ? this.imu.horizonRatio(f, vh) : null;
+      if (hr !== null) this.frontCar.setHorizon(hr);
     }
 
     // ---- 2) 自車運動（三路融合）----
@@ -280,192 +263,107 @@ export class Pipeline {
         });
       }
     }
-    // ---- 換目標時要不要清空證據 ----
-    // 原本是「id 一變就清空」，但實車量測顯示這會在最需要警示的那一刻把證據丟掉：
-    // 夜間近距離的白車，YOLO 只有 21% 的畫格抓得到（76% 在 coasting），
-    // track 因此反覆被淘汰重建 —— 104 秒內換了 28 個 id。
-    // 每次換 id 就 reset，證據永遠從零開始（實測面板：證據 0%、reason=idle）。
-    //
-    // 但「id 變了」不等於「換了一台車」：track 死掉後在同一個位置被重建，
-    // 幾何上仍是同一台車。所以改用「新舊目標框的 IoU」判斷是不是同一個物體 ——
-    // 這是可觀測的幾何事實，比 track id 這個實作細節可靠。
     const newBox = target ? target.boxAt(now) : null;
-    if (target && this.target && target.id !== this.target.id) {
-      const same = this.lastTargetBox && iou(this.lastTargetBox, newBox) >= cfg.tracker.sameTargetIou;
-      this.stats.targetChanges++;
-      if (!same) {
-        this.stats.evidenceResets++;
-        this.departure.reset();
-        this.flow.reset();
-        this.bboxScale.reset();
-        this.brake.reset();
-      }
-      // 幾何上是同一台車 → 保留證據。光流的錨定 ROI 本來就會在目標
-      // 跑出錨定框時自己重新錨定，不需要在這裡硬清。
+    if (target && this.target && target.id !== this.target.id
+        && !(this.lastTargetBox && iou(this.lastTargetBox, newBox) >= cfg.tracker.sameTargetIou)) {
+      this.stats.targetChanges++;                 // 真的換了一台車（不只是 id 重建）
     }
     this.target = target;
     this.lastTargetBox = newBox;
-    if (target) this.lastTargetTs = now;
-    // 目標的「新鮮度」：這個 tick 的目標有沒有剛被偵測更新過。
-    // 這個比例就是上面那條因果鏈的源頭，必須看得見。
+    const targetFresh = !!target && now - target.lastSeenTs <= this.freshWindowMs;
     if (target) {
       this.stats.targetTicks++;
-      if (now - target.lastSeenTs <= this.freshWindowMs) this.stats.targetFresh++;
+      if (targetFresh) this.stats.targetFresh++;
     }
 
-    // ---- 3.5) 剎車燈（快路徑）----
-    // 放在光流之前：它的結果會當成起步判定的先驗，而且比運動訊號早 0.3~1 秒。
-    let brakeRes = null;
-    // 框不新鮮時**不要分析剎車燈**。左右燈區與車身參考區都是「bbox 的固定比例」，
-    // 而 KF 外推出來的框會漂（實測 0.16 個框高）—— 漂掉的框讓取樣區落在
-    // 車身甚至框外，於是一顆從頭亮到尾的燈被讀成熄滅，誤報「鬆開剎車」。
-    // 跳過而不是硬讀：狀態本來就有黏性，少一筆量測遠好過一筆錯的量測。
-    const targetFresh = !!target && now - target.lastSeenTs <= this.freshWindowMs;
-    this.brakeStale = !!target && !targetFresh;
-    if (this.enableCarDepart && target && targetFresh) {
-      const gap = 1000 / cfg.brakeLight.hz;
-      if (now - this.lastBrakeTs >= gap) {
-        const dtMs = this.lastBrakeTs ? now - this.lastBrakeTs : gap;
-        this.lastBrakeTs = now;
-        brakeRes = this.brake.update(source, target.boxAt(now), now);
-        this._noteLamp(target.id, brakeRes, dtMs);
-        const armed = now - target.firstTs >= cfg.departure.armMs;
-        if (brakeRes.released && cfg.brakeLight.alertOnRelease && canAlert && armed) {
-          events.push({ type: 'release', text: '🟠 前車鬆開剎車，準備起步', kind: 'release' });
-        }
-        // 「踩下」：自排車從 P/N 打入 D 必須踩剎車，所以「暗了很久之後亮起」
-        // 是起步的前兆 —— 實車量測領先約 9 秒（38.3s 踩下 → 47.4s 車動）。
-        // 但 9 秒太早，出聲會變成干擾，所以預設是**無聲事件**：
-        // 徽章與分析時間軸看得到，不發出聲音與震動。
-        if (brakeRes.pressed && canAlert && armed) {
-          events.push({
-            type: 'ready', kind: 'ready',
-            text: '⏸ 前車踩下剎車（可能正在打檔）',
-            silent: !cfg.brakeLight.chmsl.alertOnPress,
-          });
-        }
+    // ---- 4) 起步判定（主路徑：關鍵幀追蹤，每幀量測，不依賴偵測器速度）----
+    const mon = this.monitor;
+    let measured = false;
+    const depart = () => {
+      if (now - this.lastDepartFireTs < cfg.standstill.cooldownMs) return;
+      this.lastDepartFireTs = now;
+      events.push({ type: 'move', text: '🚗 前車已起步！', kind: 'depart' });
+    };
+    if (this.enableCarDepart && now - this.lastMonitorTs >= 1000 / cfg.standstill.hz - 4) {
+      this.lastMonitorTs = now;
+      const t0 = performance.now();
+      // 監看期間曾證實自車靜止，之後只是暫時沒有證據 → 不算「未知」
+      if (mon.state === 'armed' && canAlert) mon.egoProven = true;
+      const okEgo = canAlert || (this.ego.state === EgoState.UNKNOWN && mon.egoProven);
+      const r = mon.update({
+        source, vw, vh, now,
+        // 用原始偵測框，不用 KF 外推：目標停著時，舊的量測比外推準
+        det: target ? target.lastBox : null,
+        detTs: target ? target.lastBoxTs : 0,
+        force: this.pinnedId !== null,
+        others: this.tracker.confirmedOf(cfg.vehicleClasses, now)
+          .filter((t) => !target || t.id !== target.id).map((t) => t.lastBox),
+        egoMoving: this.ego.state === EgoState.MOVING && !this.assumeStill,
+        primed: this.brake.primed(now),
+      });
+      this.lastMonitorMs = performance.now() - t0;
+      measured = r.measured;
+      this.stats.monitorTicks++;
+      if (r.measured) this.stats.monitorOk++;
+      else this.stats.monitorFail[mon.reason] = (this.stats.monitorFail[mon.reason] || 0) + 1;
+      if (mon.vis) this.visEvidence = mon.vis;
+      if (this.imu && this.imu.hasGyro && mon.bgStep) {
+        const b = mon.bgStep;                     // 用背景位移校準陀螺儀 → 焦距 → 地平線
+        this.imu.teachImageMotion(this.imu.integrateRotation(b.t0, b.t1), b);
       }
+      if (r.fired && okEgo) depart();
     }
+    // 追蹤中的框每幀都是量測值，比偵測框新也比 KF 外推準
+    const liveBox = mon.tracking && target && !mon.mismatchSince ? mon.box : null;
 
-    // ---- 4) 光流 + 起步判定 ----
-    let flowRes = null;
-    if (this.enableCarDepart && target) {
-      const minGap = 1000 / cfg.loop.flowHz;
-      if (now - this.lastFlowTs >= minGap) {
-        if (this.flow.cvReady) {
-          const box = target.boxAt(now);    // KF 預測到「現在」，不是幾百毫秒前的舊框
-          const tf0 = performance.now();
-          flowRes = this.flow.measure(source, box, vw, vh, now);
-          this.lastFlowMs = performance.now() - tf0;
-          this.lastFlow = flowRes;
-        }
-        this.lastFlowTs = now;
-
-        // ---- 第二條量測路徑：bbox 尺度變化率 ----
-        // 每個 tick 都餵樣本（它自己管不重疊的 600ms 窗口），
-        // 但**只有在光流這一 tick 沒產出量測時才採用它的結果** ——
-        // 同一 tick 送兩筆量測等於把同一份物理事實計入兩次證據，
-        // 那正是 v6 SPRT 的原始錯誤。
-        const bboxRes = this.bboxScale.update(target, now, vw, vh);
-        const useBbox = !(flowRes && flowRes.ok) && bboxRes.ok;
-        if (useBbox) this.stats.bboxOk++;
-
-        const meas = (flowRes && flowRes.ok) ? flowRes : (useBbox ? bboxRes : null);
-
-        if (meas) {
-          if (meas.source !== 'bbox') {
-            this.stats.flowOk++;
-            // 用量測自己的時間區間（不是「距上一幀」）積分陀螺儀，
-            // 才能和背景位移對得起來
-            this._crossCheckImu(meas, meas.t0, meas.t1);
-          }
-          const r = this.departure.update(meas, {
-            ts: now,
-            egoStill: canAlert,
-            trusted: this.trusted,
-            primed: this.brake.primed(now),
-            priorLlr: this.brake.priorLlr(),
-            armed: now - target.firstTs >= cfg.departure.armMs,
-          });
-          // 冷卻由管線層共用（候選那條路也會發同一個事件），
-          // 否則同一次起步會被主路徑與候選各報一次。
-          if (r.fired && now - this.lastDepartFireTs >= cfg.departure.cooldownMs) {
-            this.lastDepartFireTs = now;
-            events.push({ type: 'move', text: '🚗 前車已起步！', kind: 'depart' });
-          }
-        } else {
-          const reason = flowRes ? flowRes.reason : 'cv-not-ready';
-          this.stats.flowFail[reason] = (this.stats.flowFail[reason] || 0) + 1;
-          this.departure.coast(now);
-        }
-      }
-    } else if (this.enableCarDepart) {
-      // 沒有目標：coast 而非硬重置，短暫漏檢不該清空證據
-      if (this.departure.lastMeasTs) this.departure.coast(now);
-      else this.departure.reset();
-      // 這裡原本每個 tick 都 flow.reset()，代價很大：光流的特徵點與錨定 ROI
-      // 被立刻銷毀，目標一回來就得從零重新錨定、重新累積 240ms 基線。
-      // 而實車量測顯示目標「短暫消失」是常態（79% 的 tick 目標都不是新的）。
-      // 改成只有超過追蹤器的 coast 時間才真的放棄 —— 在那之前保留錨定，
-      // 目標回來時若還在錨定框內就能直接接續。
-      if (!target && this.lastTargetTs && now - this.lastTargetTs > this.tracker.effCoastMs()) {
-        this.flow.reset();
-      }
-    }
-
-    // ---- 4.5) 候選平行起步判定 ----
-    //
-    // 為什麼需要它：在這之前，整條警示路徑掛在「`selectedId` 有選對」這一件事上。
-    // 而 2026-09-11 的手持實測顯示選取本身就會錯得很徹底 —— 自車儀表板被
-    // DETR 認成 car，它的底邊在畫面最下緣 → proximity 拿到理論最大值 1.0，
-    // **每一個 tick 都被選成前車**，於是真前車從頭到尾沒有被量過一次。
-    //
-    // 三種「辨識出內裝」的方法都被實測否決了（幾何：接地點被儀表板遮住，
-    // 量到的不是接地點；視差：晃動是旋轉主導，內裝 1.2~1.3 vs 車外 1.0~1.2
-    // px/幀；語意分割：內裝被分類成 car 100%，因為分割必須給每個像素一個
-    // 類別、沒有「以上皆非」）。
-    //
-    // 所以改變的是架構而不是判據：**讓選錯目標不再致命**。
-    // 起步量測同時跑在所有候選上，選取只決定「哪一個享有昂貴的光流路徑」。
-    // bboxScale 只吃框的數字、不碰像素，每個候選各跑一份幾乎免費。
-    //
-    // 兩件必須守住的事：
-    //   * **目標本人不在這裡重複計算。** 它的證據已經走 this.departure
-    //     （光流 + bbox 兩條路），在這裡再算一份等於把同一份物理事實
-    //     計入兩次證據 —— 那正是 v6 SPRT 的原始錯誤。
-    //   * **冷卻是管線級的。** 每個候選各有自己的 lastFireTs，
-    //     沒有共用冷卻的話多個候選會各自發一次警示。
+    // ---- 4.5) 備援：偵測框寬度 ----
+    // 夜間車尾沒有紋理時主路徑建不起關鍵幀；選錯目標時主路徑看的是別的東西。
+    // 所以本車道上的每台候選車都各跑一份極便宜的寬度判定。
+    // 主路徑若正清楚看著同一台車且確定它沒動，就否決備援。
     if (this.enableCarDepart) {
       const alive = new Set();
       for (const tr of vehTracks) {
         alive.add(tr.id);
-        if (target && tr.id === target.id) continue;          // 目標走主路徑
-        if (!this.frontCar.isCandidate(tr.boxAt(now), vw, vh)) continue;
-
-        let e = this.candDeparture.get(tr.id);
-        if (!e) {
-          e = { bs: new BboxScaleEstimator(cfg), dep: new DepartureDetector(cfg) };
-          this.candDeparture.set(tr.id, e);
-        }
-        const r = e.bs.update(tr, now, vw, vh);
-        if (!r.ok) { e.dep.coast(now); continue; }
-        const d = e.dep.update(r, {
-          ts: now,
-          egoStill: canAlert,
-          trusted: this.trusted,
-          // 剎車燈只分析被選中的目標，所以候選沒有這個先驗 —— 給中性值，
-          // 不要拿目標的剎車燈狀態去套在別台車上。
-          primed: false,
-          priorLlr: 0,
-          armed: now - tr.firstTs >= cfg.departure.armMs,
-        });
-        if (d.fired && now - this.lastDepartFireTs >= cfg.departure.cooldownMs) {
-          this.lastDepartFireTs = now;
-          events.push({ type: 'move', text: '🚗 前車已起步！', kind: 'depart' });
-        }
+        const b = tr.lastBox;
+        let w = this.widthWatch.get(tr.id);
+        if (!w) { w = new WidthWatch(cfg); this.widthWatch.set(tr.id, w); }
+        if (!canAlert) { w.reset(); continue; }
+        if (!w.update(tr, vw)) continue;
+        if (!this.frontCar.isCandidate(b, vw, vh) || this.frontCar.corridorWeight(b, vw, vh) < 0.8) continue;
+        // 後面的車開走不算：前車還停在那裡
+        if (target && tr.id !== target.id && target.lastBox.w > b.w * 1.3) continue;
+        const vetoed = mon.state === 'armed' && mon.tracking && iou(mon.box, b) > 0.2
+          && mon.d < 0.5 * mon.thr;
+        if (!vetoed) depart();
       }
-      for (const id of this.candDeparture.keys()) {
-        if (!alive.has(id)) this.candDeparture.delete(id);     // track 死了就丟掉
+      for (const id of this.widthWatch.keys()) if (!alive.has(id)) this.widthWatch.delete(id);
+    }
+
+    // ---- 4.6) 剎車燈 ----
+    // 燈區是「框的固定比例」，所以只在框可信時分析：逐幀追蹤框優先，其次新鮮偵測框。
+    let brakeRes = null;
+    this.brakeStale = !!target && !targetFresh && !liveBox;
+    if (this.enableCarDepart && target && !this.brakeStale) {
+      const gap = 1000 / cfg.brakeLight.hz;
+      if (now - this.lastBrakeTs >= gap) {
+        const dtMs = this.lastBrakeTs ? now - this.lastBrakeTs : gap;
+        this.lastBrakeTs = now;
+        brakeRes = this.brake.update(source, liveBox || newBox, now);
+        this._noteLamp(target.id, brakeRes, dtMs);
+        // 只有確認前車「停著」時，剎車燈的變化才與起步有關
+        if (mon.state === 'armed' && canAlert) {
+          if (brakeRes.released && cfg.brakeLight.alertOnRelease) {
+            events.push({ type: 'release', text: '🟠 前車鬆開剎車，準備起步', kind: 'release' });
+          }
+          // 自排車打檔必須踩剎車 → 起步前兆，但領先太久，預設無聲
+          if (brakeRes.pressed) {
+            events.push({
+              type: 'ready', kind: 'ready',
+              text: '⏸ 前車踩下剎車（可能正在打檔）',
+              silent: !cfg.brakeLight.chmsl.alertOnPress,
+            });
+          }
+        }
       }
     }
 
@@ -493,22 +391,24 @@ export class Pipeline {
         canAlert,
         assumeStill: this.assumeStill,
         speed: this.ego.speed,
-        target: target ? { id: target.id, box: target.boxAt(now), score: target.score } : null,
+        target: target ? { id: target.id, box: liveBox || newBox, score: target.score } : null,
         pinnedId: this.pinnedId,
         tracks: this.tracker.tracks.map((t) => ({
-          id: t.id, classId: t.classId, box: t.boxAt(now),
+          id: t.id, classId: t.classId,
+          box: liveBox && t.id === target.id ? liveBox : t.boxAt(now),
           confirmed: t.confirmed, score: t.score,
           // 「還沒被新的偵測更新」的門檻要跟**實際量到的**偵測週期綁在一起。
           // 寫死 60ms 會讓每個框永遠是虛線；用設定的 detectHz 也一樣 ——
           // 推論比 8Hz 慢的時候（384 模型不存在、退回 640px 就是這種情形），
           // 每個框還是永遠虛線，等於這個指示燈壞掉。
-          coasting: now - t.lastSeenTs > this.freshWindowMs,
+          coasting: now - t.lastSeenTs > this.freshWindowMs && !(liveBox && t.id === target.id),
         })),
         horizon: this.frontCar.horizon,
         laneCenterX: this.frontCar.laneCenterX,
         egoRegions: this.frontCar.egoRegions,
         corridor: this._corridorPoly(vw, vh),
-        departure: this.departure.status(now),
+        departure: mon.status(),
+        measured,
         brake: brakeRes,
         brakeState: this.brake.state,
         brakePrimed: this.brake.primed(now),
@@ -530,71 +430,14 @@ export class Pipeline {
         brakeLevel: Math.min(this.brake.levelL, this.brake.levelR),
         brakeBlinking: this.brake.blinking,
         brakeOffRatio: cfg.brakeLight.offRatio,
-        flow: flowRes,
-        lastFlow: this.lastFlow,
         light: lightInfo,
         lightColor: this.light.lastColor,
-        trusted: this.trusted,
-        imuDisagree: this.imuDisagree,
         imuCalibrated: this.imu ? this.imu.calibrated : false,
         imuQuality: this.imu ? this.imu.calibX.quality : 0,
         stats: this.stats,
         trackerStats: this.tracker.stats,
       },
     };
-  }
-
-  /**
-   * IMU 交叉檢核：
-   *   1. 把「陀螺儀積分出的旋轉角」對「視覺觀測到的背景位移」做線上回歸，
-   *      學出增益（含符號、焦距、安裝姿態）——不需要手填 FOV
-   *   2. 增益學好後，反過來用陀螺儀預測背景該怎麼動。
-   *      若預測與觀測嚴重不符，代表「背景」本身不可信
-   *      （最常見的原因就是旁車道車流佔了背景點多數，RANSAC 鎖到移動車群
-   *       —— 這正是 v6 誤報起步的主要來源之一）
-   *      → 本 tick 標記為不可信，不累積證據
-   *   3. 扣掉旋轉後的殘差就是相機的平移分量，交給 egoMotion 當靜止判定的備援
-   */
-  _crossCheckImu(flowRes, prevTs, now) {
-    this.trusted = true;
-    this.imuDisagree = 0;
-
-    // ---- 背景尺度變化率 → 自車是否在前進 ----
-    // 自車前進 → 背景（路面、建物、旁車）逼近 → 背景尺度 > 1。
-    // 這是判斷「自車有沒有在動」最直接的視覺證據，而且**旋轉不改變尺度**，
-    // 所以它對手機晃動天然免疫（位移殘差那一路不是）。
-    // 用途：否決 GPS 的靜止漂移（實測停在路口時 GPS 常跳 2~5 km/h）。
-    const bg = flowRes.bg;
-    const bgExpZ = (bg && bg.sigmaS > 0 && isFinite(bg.sigmaS))
-      ? Math.log(bg.s) * bg.s / bg.sigmaS
-      : null;
-    // z 只說「這個變化在統計上顯著嗎」，不說「它在物理上大不大」。
-    // σ_s 是近百個背景點的標準誤，小到 3e-4 —— 站著不動也能量出 8σ。
-    // 所以同時把物理量（背景的 1/TTC，1/秒）算出來給 ego 判定用。
-    const bgInvTtc = (bg && flowRes.dt > 0) ? -Math.log(bg.s) / flowRes.dt : null;
-    this.visEvidence = { resid: null, bgExpZ, bgInvTtc };
-
-    if (!this.imu || !this.imu.hasGyro) return;
-
-    const rot = this.imu.integrateRotation(prevTs, now);
-    const obs = flowRes.bgObs;
-
-    if (this.imu.calibrated) {
-      const pred = this.imu.predictImageMotion(rot);
-      const ex = obs.dx - pred.dx;
-      const ey = obs.dy - pred.dy;
-      const residMag = Math.hypot(ex, ey);
-      const sigma = Math.hypot(this.imu.calibX.residSigma, this.imu.calibY.residSigma);
-      if (sigma > 1e-6) {
-        this.imuDisagree = residMag / sigma;
-        if (this.imuDisagree > this.cfg.imu.disagreeSigma) this.trusted = false;
-      }
-      // 扣掉旋轉後的平移殘差（換回影像 px）→ 自車平移的視覺證據
-      this.visEvidence.resid = residMag / Math.max(flowRes.roi.scale, 1e-3);
-    }
-
-    // 學習永遠要做（包含尚未校準完成時）
-    this.imu.teachImageMotion(rot, obs);
   }
 
   /** 累積「這個框被觀察了多久、期間有沒有出現剎車燈」 */
@@ -639,27 +482,18 @@ export class Pipeline {
     l.push(this.frontCar.debugLine());
     const st = this.stats;
     l.push(`target 新鮮 ${st.targetTicks ? (st.targetFresh / st.targetTicks * 100).toFixed(0) : '--'}%`
-      + ` 換手 ${st.targetChanges} 次（其中清空證據 ${st.evidenceResets} 次）`);
+      + ` 換車 ${st.targetChanges} 次`);
     const ts2 = this.tracker.stats;
     l.push(`高分框 ${ts2.dets} → 配對 ${ts2.matched} 新建 ${ts2.created} 淘汰 ${ts2.dropped}`
       + `｜低分框 ${ts2.detsLow} → 救回 ${ts2.recoveredLow}`);
-    l.push(this.departure.debugLine());
+    l.push(this.monitor.debugLine());
     l.push(this.brake.debugLine());
-    if (this.lastFlow) {
-      const f = this.lastFlow;
-      l.push(f.ok
-        ? `flow fg=${f.fg.nIn}/${f.fg.n} bg=${f.bg.nIn}/${f.bg.n}(${(f.bg.inlierRatio * 100).toFixed(0)}%)`
-          + ` sRel=${f.sRel.toFixed(5)}±${f.sigmaRel.toExponential(1)} dy=${f.dyRel.toFixed(2)}`
-        : `flow FAIL: ${f.reason}`);
-    }
-    l.push(this.bboxScale.debugLine() + ` 採用 ${this.stats.bboxOk} 筆`);
     const bz = this.visEvidence && this.visEvidence.bgExpZ;
     const bv = this.visEvidence && this.visEvidence.bgInvTtc;
     l.push(`bgExpZ=${bz === null || bz === undefined ? '--' : bz.toFixed(1)}`
       + ` bg1/TTC=${bv === null || bv === undefined ? '--' : bv.toFixed(3)}`
-      + `（要 |z|>${this.cfg.ego.visualStaticZ} 且 |1/TTC|>${this.cfg.ego.visualStaticInvTtc} 才算行駛中）`);
-    l.push(`imu cal=${this.imu?.calibrated ? 'Y' : 'N'} q=${(this.imu?.calibX.quality || 0).toFixed(2)}`
-      + ` disagree=${this.imuDisagree.toFixed(1)}σ trusted=${this.trusted ? 'Y' : 'N'}`);
+      + `（背景逼近 >${this.cfg.ego.visualStaticInvTtc}/s 才算行駛中）`);
+    l.push(`imu cal=${this.imu?.calibrated ? 'Y' : 'N'} q=${(this.imu?.calibX.quality || 0).toFixed(2)}`);
     l.push(this.light.debugLine());
     return l;
   }

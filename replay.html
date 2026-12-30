@@ -190,7 +190,7 @@ function render(r) {
     ['TP / FP / FN', `${r.tp} / ${r.fp} / ${r.fn}`, ''],
     ['綠燈事件', String(r.greenEvents), ''],
     ['影片長度', r.durationSec.toFixed(1) + ' s', ''],
-    ['光流成功 tick', `${r.flowStats.flowOk}`, ''],
+    ['逐幀監看成功', `${r.monitorStats.monitorOk}/${r.monitorStats.monitorTicks}`, ''],
   ];
   $('metrics').innerHTML = m.map(([k, v, c]) =>
     `<div class="metric"><div class="k">${k}</div><div class="big ${c}">${v}</div></div>`
@@ -203,9 +203,9 @@ function render(r) {
     '<tr><th>時間</th><th>類型</th><th>內容</th></tr>' +
     (rows || '<tr><td colspan="3">（無事件）</td></tr>');
 
-  const fails = Object.entries(r.flowStats.flowFail || {}).sort((a, b) => b[1] - a[1]);
+  const fails = Object.entries(r.monitorStats.monitorFail || {}).sort((a, b) => b[1] - a[1]);
   log('');
-  log('=== 光流失敗原因分佈 ===');
+  log('=== 未能監看的原因分佈 ===');
   for (const [k, v] of fails) log(`  ${k}: ${v}`);
 }
 </script>
